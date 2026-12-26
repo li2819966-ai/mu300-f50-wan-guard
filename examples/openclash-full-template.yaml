@@ -1,4 +1,4 @@
-# OpenClash 多机场完整配置模板（由真机配置脱敏整理，仅供参考）
+# OpenClash 多机场完整配置模板（仅供参考）
 # 适用内核：普通 mihomo（Clash.Meta）内核、Smart 内核均可。
 #   - 模板中的「智能选择」「XX-自动选择」使用标准 url-test，普通内核可直接跑；
 #     若你用 Smart 内核，可把这两类组的 type 改回 smart 并按需加回 uselightgbm 等 Smart 专属参数。

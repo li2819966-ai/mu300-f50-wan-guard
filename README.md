@@ -187,7 +187,7 @@ python3 tools/ensure-probe-config.py --apply --restart
 
 打开本仓库 `examples/probe-helpers.template.yaml`，按文件内注释把两个组和两个 `listeners` 合并进当前 YAML（模板已带 `DIRECT` 兜底避免空组校验失败）。改完可用 `clash_meta -t` 先自检再重启 OpenClash。
 
-**方法四：直接参考真机脱敏的完整配置模板**
+**方法四：直接参考完整配置模板**
 
 本仓库 `examples/openclash-full-template.yaml` 也内置了 `_节点探测`、`_出口探测` 和 `17891/17892` 监听，自动优选组统一用标准 `url-test`（普通 mihomo 与 Smart 内核均通过 `-t` 校验），适合从零搭建多机场分流。把 `proxy-providers` 里的订阅 URL 和 `secret` 改成你自己的即可使用；若你的自动优选组名是 `智能选择` 而不是 `自动选择`，可在 `/etc/wan-guard-settings.json` 中把 `auto_group` 改为 `"智能选择"`（只影响概览展示，不影响重拨逻辑）。
 
