@@ -1,0 +1,15 @@
+{
+  "admin/vpn/wan-guard": {
+    "title": "蜂窝会话质量守护",
+    "order": 1,
+    "action": {
+      "type": "view",
+      "path": "wan-guard/status"
+    },
+    "depends": {
+      "fs": {
+        "/usr/sbin/wan-guard": "executable"
+      }
+    }
+  }
+}

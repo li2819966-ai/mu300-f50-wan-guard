@@ -1,0 +1,2515 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""蜂窝会话质量守护 (wan-guard)
+
+检测思路：
+- 每次从 8 家机场各随机抽 1 个节点，通过隐藏探测组 `_节点探测` 实测
+  https://www.gstatic.com/generate_204（4 秒超时）。
+- 8 个样本中 >= 6 个成功（75%）判定会话合格；连续 2 轮不合格才重拨 WAN。
+- 重拨后等待 WAN 就绪并静置 90 秒再复检；单次故障最多重拨 3 次，每日最多 6 次，
+  连续失败达到单次上限后冷却 30 分钟。
+- 国内直连也不通时跳过重拨（交给兜底断网看门狗（如已配置 watchcat）），避免重复拨号。
+- 每次检查结果写入 /tmp/wan-guard.json，供 /wan-guard.html 可视化页面展示。
+- 重拨开始、恢复成功、暂停重拨时按所选通道推送通知。
+
+用法:
+  wan-guard           守护主循环
+  wan-guard once      只做一轮质检并写状态（不重拨），打印 JSON 后退出
+"""
+import fcntl
+import ipaddress
+import json
+import math
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if "/usr/libexec" not in sys.path:
+    sys.path.insert(0, "/usr/libexec")
+import wg_push
+
+# ===== 可调参数 =====
+PROBE_GROUP = "_节点探测"
+SELECT_GROUP = "手动选择"
+AUTO_GROUP = "自动选择"
+TEST_URL = "https://www.gstatic.com/generate_204"
+DOMESTIC_URL = "https://www.baidu.com"
+TEST_TIMEOUT_MS = 4000
+TARGET_SAMPLES = 8           # 机场不足 8 家时，把 8 个样本均摊到各家
+MAX_SAMPLES = 12             # 机场超过 12 家时，每轮随机抽 12 家（每家 1 个）
+PASS_RATIO = 0.625           # 通过线：样本成功率 >= 62.5%（8 个样本时即 >= 5）
+AIRPORT_VEHICLES = ("HTTP", "Inline", "File")
+CHECK_INTERVAL = 300         # 合格后下次质检间隔（秒）
+CONFIRM_DELAY = 45           # 首轮不合格后复检间隔（秒）
+WARMUP_SECONDS = 90          # WAN 就绪/重拨后静置时间（秒）
+MAX_PER_INCIDENT = 3         # 单次故障最多重拨次数
+MAX_PER_DAY = 6              # 每日重拨上限
+GIVEUP_COOLDOWN = 1800       # 达到单次上限后的冷却时间（秒）
+STATE_FILE = "/tmp/wan-guard.json"
+EGRESS_FILE = "/tmp/wan-guard-egress.json"
+EGRESS_GROUP = "_出口探测"
+EGRESS_PROBE_PORT = 17891
+EGRESS_DIRECT_PORT = 17892
+EGRESS_CHECK_INTERVAL = 15    # 检查分流选路变化的间隔（秒）
+EGRESS_IP_TTL = 1800          # 同一节点出口 IP 缓存刷新时间（秒）
+PROVIDERS_FILE = "/tmp/wan-guard-providers.json"
+PROVIDERS_CHECK_INTERVAL = 60
+PROVIDERS_LOW_RATIO = 0.5      # 机场存活率低于该值视为异常
+PROVIDERS_RECOVER_RATIO = 0.65 # 回升到该值视为恢复
+PROVIDERS_LOW_ROUNDS = 3       # 连续低存活轮数（约 3 分钟一轮）后才告警
+PROVIDERS_RECOVER_ROUNDS = 2   # 已告警后需连续回升到恢复线以上的轮数才发恢复
+PROVIDERS_MULTI_LOW_ROUNDS = 5 # 多家同时偏低需连续 5 轮才合并告警一次
+PROVIDER_HC_COOLDOWN = 900     # 同一机场自动补测最短间隔（秒）
+PROVIDERS_SPOTCHECK_RATIO = 0.6    # 上报存活率低于 60% 纳入多机场低存活复核
+PROVIDERS_SPOTCHECK_MIN_RATIO = 0.4 # 实测复核触发家数比例：ceil(N*0.4)，至少 2 家且不超过 N
+SERVER_MAP_TTL = 300                 # 服务器地址映射缓存秒数（增删订阅后自动刷新，无需重启守护）
+PROVIDERS_SPOTCHECK_NODES = 4      # 每家随机实测 4 个节点（首测即记，不换备用节点）
+PROVIDERS_SPOTCHECK_CONFIRM = 2    # 需连续 2 轮独立随机实测确认才重拨
+# 串行定向洗白（独立后台线程，消除内核重启/集中测速后的 alive=false 假阴性残留）
+WASH_FILE = "/tmp/wan-guard-wash.json"
+HC_LOCK_FILE = "/tmp/wan-guard-hc.lock"   # provider 健康检查全局互斥锁：任意时刻最多 1 家在做健康检查
+WASH_TRIGGER_RATIO = 0.60                 # 上报存活率低于 60% 纳入定向洗白候选
+WASH_CAMPAIGN_COOLDOWN = 1200             # 常规多家偏低整场洗白最短间隔（20 分钟）
+WASH_PER_PROVIDER_COOLDOWN = 1500         # 同一机场常规洗白最短间隔（25 分钟）
+WASH_CORE_SETTLE = 150                    # 内核启动后先稳定 150 秒再洗白/累计告警轮数，避开启动冲击期
+WASH_POST_RESTART_WINDOW = 1800           # 内核启动后 30 分钟内允许触发「重启恢复洗白」
+WASH_RESTART_MAX_ROUNDS = 2               # 每次内核重启最多安排 2 轮恢复洗白（防反复测速）
+WASH_RESTART_ROUND_GAP = 600              # 重启恢复两轮洗白之间至少间隔 10 分钟
+WASH_BETWEEN_DELAY = 20                   # 相邻两家洗白之间的串行间隔（秒）
+WASH_MAX_PER_CAMPAIGN = 10                # 单场最多串行洗白家数上限
+
+PROVIDER_TRAFFIC_WARN = 0.9    # 订阅流量使用超过该比例提醒
+PROVIDER_EXPIRE_DAYS = 3       # 订阅剩余天数不足时提醒
+SERVICES_FILE = "/tmp/wan-guard-services.json"
+SERVICES_CHECK_INTERVAL = 1800  # 关键分流服务巡检间隔（秒）
+MIXED_PROXY = "http://127.0.0.1:7893"
+SERVICE_PROBES = [
+    ("AI", "AI", "https://chatgpt.com/"),
+    ("Netflix", "Netflix", "https://www.netflix.com/"),
+    ("TikTok", "TikTok", "https://www.tiktok.com/"),
+    ("Google", "Google", "https://www.google.com/generate_204"),
+    ("YouTube", "YouTube", "https://www.youtube.com/generate_204"),
+    ("GitHub", "GitHub", "https://github.com/"),
+    ("Steam", "Steam", "https://store.steampowered.com/"),
+    ("Telegram", "Telegram", "https://web.telegram.org/"),
+    ("PikPak", "PikPak", "https://mypikpak.com/"),
+    ("X", "X", "https://x.com/"),
+]
+SLOW_AVG_MS = 1500            # 慢会话判定：成功样本平均延迟阈值（毫秒）
+SLOW_NODE_MS = 1500           # 单节点视为高延迟的阈值（毫秒）
+SLOW_RATIO = 0.75             # 慢会话判定：高延迟样本占比阈值
+CMD_FILE = "/tmp/wan-guard-cmd.json"
+NOTIFY_PREF_FILE = "/etc/wan-guard-notify.json"
+NOTIFY_HISTORY_FILE = "/tmp/wan-guard-notify-history.json"
+NOTIFY_HISTORY_MAX = 60
+NOTIFY_KINDS = ("provider_alert", "provider_usage", "service_alert", "redial")
+DISABLED_NOTIFY_KINDS = ("egress_alert",)
+NOTIFY_KIND_LABELS = {
+    "provider_alert": "机场节点存活",
+    "provider_usage": "机场流量/到期",
+    "service_alert": "服务巡检",
+    "redial": "重拨/会话",
+    "other": "其他",
+    "test": "测试消息",
+}
+DEFAULT_NOTIFY_PREFS = {k: True for k in NOTIFY_KINDS}
+SETTINGS_FILE = "/etc/wan-guard-settings.json"
+EGRESS_NOTIFY_GROUPS = ("节点选择", "手动选择", "漏网之鱼", "AI", "Netflix", "TikTok",
+                        "GitHub", "Google", "YouTube", "Steam", "Telegram", "PikPak", "X")
+LOG_FILE = "/tmp/log/wan-guard.log"
+LOCK_FILE = "/tmp/wan-guard-probe.lock"
+PING_TARGET = "223.5.5.5"
+WAN_IFACE = "wan"
+
+running = True
+BASE, SECRET = "http://127.0.0.1:9090", ""
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_SETTINGS_MTIME = [0.0]
+_SETTINGS_ACTIVE_KEYS = set()
+_MIXED_CACHE = [0.0, "http://127.0.0.1:7893"]
+
+_SETTINGS_RULES = (
+    # (json_key, global_name, type, min, max)
+    ("check_interval", "CHECK_INTERVAL", "int", 60, 3600),
+    ("confirm_delay", "CONFIRM_DELAY", "int", 15, 600),
+    ("warmup_seconds", "WARMUP_SECONDS", "int", 15, 600),
+    ("max_per_incident", "MAX_PER_INCIDENT", "int", 1, 10),
+    ("max_per_day", "MAX_PER_DAY", "int", 1, 50),
+    ("pass_ratio", "PASS_RATIO", "float", 0.1, 1.0),
+    ("egress_probe_port", "EGRESS_PROBE_PORT", "int", 1024, 65535),
+    ("egress_direct_port", "EGRESS_DIRECT_PORT", "int", 1024, 65535),
+    ("providers_check_interval", "PROVIDERS_CHECK_INTERVAL", "int", 30, 3600),
+    ("services_check_interval", "SERVICES_CHECK_INTERVAL", "int", 60, 86400),
+    ("wan_iface", "WAN_IFACE", "str", None, r"^[A-Za-z0-9_.-]{1,32}$"),
+    ("probe_group", "PROBE_GROUP", "str", None, r"^[^\x00-\x1f]{1,64}$"),
+    ("select_group", "SELECT_GROUP", "str", None, r"^[^\x00-\x1f]{1,64}$"),
+    ("auto_group", "AUTO_GROUP", "str", None, r"^[^\x00-\x1f]{1,64}$"),
+    ("egress_group", "EGRESS_GROUP", "str", None, r"^[^\x00-\x1f]{1,64}$"),
+    ("test_url", "TEST_URL", "str", None, r"^https?://[^\s]{1,200}$"),
+    ("domestic_url", "DOMESTIC_URL", "str", None, r"^https?://[^\s]{1,200}$"),
+    ("ping_target", "PING_TARGET", "str", None, r"^[A-Za-z0-9.:_-]{1,64}$"),
+    ("mixed_proxy", "MIXED_PROXY", "str", None, r"^http://[A-Za-z0-9.:%_-]+$"),
+)
+
+
+def apply_settings(force=False):
+    """从 /etc/wan-guard-settings.json 读取可调参数（存在才覆盖；主循环检测 mtime 热加载）。"""
+    g = globals()
+    try:
+        st = os.stat(SETTINGS_FILE)
+        mtime = st.st_mtime
+    except OSError:
+        _SETTINGS_ACTIVE_KEYS.clear()
+        return False
+    if not force and mtime == _SETTINGS_MTIME[0]:
+        return False
+    _SETTINGS_MTIME[0] = mtime
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return False
+    except Exception as ex:
+        log("settings parse error: %s" % ex)
+        return False
+    active = set()
+    for key, gname, typ, lo, hi in _SETTINGS_RULES:
+        if key not in data:
+            continue
+        val = data[key]
+        try:
+            if typ == "int":
+                val = int(val)
+                if val < lo or val > hi:
+                    raise ValueError("range")
+            elif typ == "float":
+                val = float(val)
+                if val < lo or val > hi:
+                    raise ValueError("range")
+            else:
+                val = str(val).strip()
+                if not re.match(hi, val):
+                    raise ValueError("pattern")
+            g[gname] = val
+            active.add(key)
+        except Exception:
+            log("settings ignored invalid value for %s" % key)
+    _SETTINGS_ACTIVE_KEYS.clear()
+    _SETTINGS_ACTIVE_KEYS.update(active)
+    return True
+
+
+def get_mixed_proxy():
+    """未在 settings 显式指定 mixed_proxy 时，自动跟随生效 YAML 的 mixed-port。"""
+    if "mixed_proxy" in _SETTINGS_ACTIVE_KEYS and MIXED_PROXY:
+        return MIXED_PROXY
+    now = time.time()
+    if now - _MIXED_CACHE[0] < 60:
+        return _MIXED_CACHE[1]
+    port = 7893
+    try:
+        cfg = subprocess.check_output(
+            ["uci", "-q", "get", "openclash.config.config_path"], timeout=5
+        ).decode("utf-8", "replace").strip()
+        with open(cfg, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("mixed-port:"):
+                    v = s.split(":", 1)[1].strip().strip("'\"")
+                    if v.isdigit():
+                        port = int(v)
+                    break
+    except Exception:
+        pass
+    _MIXED_CACHE[0] = now
+    _MIXED_CACHE[1] = "http://127.0.0.1:%d" % port
+    return _MIXED_CACHE[1]
+
+state = {}
+
+
+# ===== 基础工具 =====
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        if os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 200 * 1024:
+            with open(LOG_FILE, "rb") as f:
+                tail = f.read()[-50000:]
+            with open(LOG_FILE, "wb") as f:
+                f.write(tail)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def sleep_interruptible(seconds):
+    end = time.time() + max(0, seconds)
+    while running and time.time() < end:
+        time.sleep(min(1.0, max(0.0, end - time.time())))
+
+
+def load_api():
+    path = ""
+    try:
+        path = subprocess.check_output(
+            ["uci", "-q", "get", "openclash.config.config_path"], timeout=5
+        ).decode("utf-8", "replace").strip()
+    except Exception:
+        path = ""
+    port, secret = 9090, ""
+    if path and os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if s.startswith("secret:"):
+                        secret = s.split(":", 1)[1].strip().strip("\"'")
+                    elif s.startswith("external-controller:"):
+                        v = s.split(":", 1)[1].strip().strip("\"'")
+                        if ":" in v:
+                            port = int(v.rsplit(":", 1)[1])
+                        elif v.isdigit():
+                            port = int(v)
+        except Exception:
+            pass
+    return "http://127.0.0.1:%d" % port, secret
+
+
+def api(path, method="GET", body=None, timeout=10):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        BASE + path,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": "Bearer " + SECRET,
+            "Content-Type": "application/json",
+        },
+    )
+    with opener.open(req, timeout=timeout) as r:
+        raw = r.read().decode("utf-8", "replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def q(s):
+    return urllib.parse.quote(s, safe="")
+
+
+def run_cmd(args, timeout=10):
+    try:
+        return subprocess.run(
+            args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=timeout, check=False
+        ).stdout.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+# ===== 推送 =====
+def pushplus_token():
+    return wg_push.pushplus_token()
+
+
+def notify_kind_of(title):
+    t = str(title or "")
+    if "流量" in t or "到期" in t or "套餐" in t:
+        return "provider_usage"
+    if "存活" in t or "机场" in t or "洗白" in t:
+        return "provider_alert"
+    if "巡检" in t or "服务" in t:
+        return "service_alert"
+    if "重拨" in t or "蜂窝会话" in t:
+        return "redial"
+    return "other"
+
+
+def record_notify(kind, title, status, detail="", channel=""):
+    wg_push.append_history({
+        "kind": kind, "title": title, "status": status,
+        "detail": detail, "channel": channel,
+    }, max_items=NOTIFY_HISTORY_MAX)
+
+
+def notify(title, content):
+    """发送通知：归类开关过滤 -> 按所选通道（微信/钉钉/双通道）推送 -> 记录历史。"""
+    kind = notify_kind_of(title)
+    if kind in DISABLED_NOTIFY_KINDS:
+        log("notify skipped (disabled kind): %s" % kind)
+        return False
+    prefs = load_notify_prefs()
+    if not prefs.get(kind, True):
+        log("notify skipped by preference: %s" % kind)
+        record_notify(kind, title, "skipped", "页面开关已关闭")
+        return False
+    ch = wg_push.load_channel()
+    results = wg_push.send_all(title, content, channel=ch, timeout=10, retries=2)
+    for target, ok, detail in results:
+        label = wg_push.target_label(target)
+        if ok:
+            log("notify sent (%s): %s" % (label, detail[:120]))
+            record_notify(kind, title, "sent", detail, channel=label)
+        else:
+            log("notify failed (%s): %s" % (label, detail[:120]))
+            record_notify(kind, title, "failed", detail, channel=label)
+    return bool(results) and all(ok for _, ok, _ in results)
+
+
+def load_notify_prefs():
+    prefs = dict(DEFAULT_NOTIFY_PREFS)
+    try:
+        with open(NOTIFY_PREF_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            for k in DEFAULT_NOTIFY_PREFS:
+                if k in d:
+                    prefs[k] = bool(d[k])
+    except Exception:
+        pass
+    return prefs
+
+
+def notify_kind(kind, title, content):
+    """显式类型推送；notify 内部已做开关过滤与历史记录。"""
+    return notify(title, content)
+
+
+# ===== 环境信息采集 =====
+def wan_status():
+    out = {}
+    try:
+        raw = subprocess.check_output(
+            ["ubus", "call", "network.interface.%s" % WAN_IFACE, "status"], timeout=5
+        ).decode("utf-8", "replace")
+        d = json.loads(raw)
+        ip = ""
+        addrs = d.get("ipv4-address") or []
+        if addrs and isinstance(addrs[0], dict):
+            ip = addrs[0].get("address") or ""
+        out = {
+            "up": bool(d.get("up")),
+            "ip": ip,
+            "uptime": int(d.get("uptime") or 0),
+        }
+    except Exception:
+        out = {"up": False, "ip": "", "uptime": 0}
+    return out
+
+
+def ping_info():
+    txt = run_cmd(["ping", "-c", "3", "-W", "1", PING_TARGET], timeout=8)
+    loss = 100.0
+    avg = None
+    m = re.search(r"(\d+(?:\.\d+)?)%\s+packet loss", txt)
+    if m:
+        loss = float(m.group(1))
+    m = re.search(r"(?:rtt|round-trip)[^=]*=\s*[\d.]+/([\d.]+)/[\d.]+\s*ms", txt)
+    if m:
+        avg = round(float(m.group(1)), 1)
+    return {"loss": loss, "avg": avg, "ok": loss < 100 and avg is not None}
+
+
+def signal_info():
+    try:
+        raw = subprocess.check_output(
+            ["ubus", "call", "mu300.modem", "signal", '{"slot":"0"}'], timeout=5
+        ).decode("utf-8", "replace")
+        d = json.loads(raw)
+        sig = d.get("sig") or {}
+        src = d.get("sig_src") or ""
+        if not sig:
+            return {}
+        def num(k):
+            v = sig.get(k)
+            try:
+                return round(float(v), 1)
+            except Exception:
+                return None
+        return {
+            "mode": "5G NR" if src == "nr" else "4G LTE",
+            "band": sig.get("band"),
+            "rsrp": num("rsrp"),
+            "rsrq": num("rsrq"),
+            "sinr": num("sinr"),
+            "bw_mhz": sig.get("bw_mhz"),
+        }
+    except Exception:
+        return {}
+
+
+def discover_airports(pp=None):
+    """从当前 Clash 配置动态发现所有机场 provider（HTTP/Inline/File），不写死名单。"""
+    if pp is None:
+        try:
+            pp = api("/providers/proxies", timeout=10).get("providers") or {}
+        except Exception:
+            return []
+    out = []
+    if not isinstance(pp, dict):
+        return out
+    for name, item in pp.items():
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "Proxy":
+            continue
+        if item.get("vehicleType") not in AIRPORT_VEHICLES:
+            continue
+        ps = item.get("proxies") or []
+        nodes = [p.get("name") for p in ps if isinstance(p, dict) and p.get("name")]
+        if not nodes:
+            continue
+        out.append({"name": name, "nodes": nodes, "proxies": ps})
+    out.sort(key=lambda x: x["name"])
+    return out
+
+
+def provider_snapshot():
+    out = []
+    try:
+        for p in discover_airports():
+            ps = p.get("proxies") or []
+            total = len(ps)
+            alive = sum(1 for x in ps if isinstance(x, dict) and x.get("alive"))
+            out.append({
+                "name": p["name"],
+                "alive": alive,
+                "total": total,
+                "ratio": round(alive / total, 3) if total else 0,
+            })
+    except Exception:
+        pass
+    return out
+
+
+def current_selection():
+    out = {}
+    for key, group in (("manual", SELECT_GROUP), ("auto", AUTO_GROUP)):
+        try:
+            out[key] = api("/proxies/" + q(group), timeout=5).get("now") or "-"
+        except Exception:
+            out[key] = "-"
+    return out
+
+
+def domestic_probe():
+    try:
+        r = api(
+            "/proxies/DIRECT/delay?url=%s&timeout=%d"
+            % (urllib.parse.quote(DOMESTIC_URL, safe=""), TEST_TIMEOUT_MS),
+            timeout=TEST_TIMEOUT_MS / 1000.0 + 4,
+        )
+        d = r.get("delay")
+        if isinstance(d, int) and 0 < d < 65535:
+            return {"ok": True, "delay": d}
+    except Exception:
+        pass
+    return {"ok": False, "delay": None}
+
+
+def refresh_env():
+    state["wan"] = wan_status()
+    state["ping"] = ping_info()
+    state["signal"] = signal_info()
+    state["current"] = current_selection()
+    state["providers"] = provider_snapshot()
+
+
+
+# ===== 分流出口节点与出口 IP 探测 =====
+EGRESS_GROUP_ORDER = [
+    "节点选择", "漏网之鱼", "手动选择", "自动选择", "AI", "Netflix", "TikTok",
+    "GitHub", "Google", "YouTube", "Steam", "Telegram", "PikPak", "测速专用",
+    "直连", "Microsoft", "X",
+]
+
+
+def _resolve_chain(proxies, target):
+    """沿 Selector/URLTest 的 now 链解析最终出口；返回 (chain, leaf)。
+    leaf 为具体机场节点名或 'DIRECT'；无法解析时 leaf=None。
+    """
+    chain, seen, cur = [], set(), target
+    while cur and cur not in seen:
+        seen.add(cur)
+        chain.append(cur)
+        v = proxies.get(cur)
+        if not v:
+            break
+        typ = v.get("type")
+        if typ in ("Selector", "URLTest", "Fallback", "LoadBalance"):
+            nxt = v.get("now")
+            if not nxt:
+                return chain, None
+            cur = nxt
+            continue
+        if typ == "Direct":
+            return chain, "DIRECT"
+        if typ in ("Reject", "RejectDrop"):
+            return chain, None
+        return chain, None
+    if cur in proxies:
+        if proxies[cur].get("type") == "Direct":
+            return chain, "DIRECT"
+        return chain, None
+    return chain, cur
+
+
+def build_egress_plan():
+    """根据当前规则目标与分组选择，解析所有实际使用到的出口节点/分组。"""
+    proxies = api("/proxies", timeout=8).get("proxies") or {}
+    rules = api("/rules", timeout=8).get("rules") or []
+    targets = []
+    for r in rules:
+        t = r.get("proxy")
+        if not t or t in targets:
+            continue
+        if t in ("DIRECT", "REJECT", "REJECT-DROP", "AdBlock", "拦截"):
+            continue
+        if t not in proxies:
+            continue
+        targets.append(t)
+    for extra in ("节点选择", "手动选择", "自动选择"):
+        if extra in proxies and extra not in targets:
+            targets.append(extra)
+
+    exits = {}
+    default_info = None
+    manual_info = None
+    for t in targets:
+        chain, leaf = _resolve_chain(proxies, t)
+        if not leaf:
+            continue
+        key = "DIRECT" if leaf == "DIRECT" else leaf
+        disp = chain[-1] if key == "DIRECT" else leaf
+        e = exits.get(key)
+        if e is None:
+            e = {"key": key, "node": disp, "direct": key == "DIRECT", "groups": [], "chain": chain}
+            exits[key] = e
+        if t not in e["groups"]:
+            e["groups"].append(t)
+        info = {"group": t, "chain": chain, "node": disp, "key": key}
+        if t == "节点选择":
+            default_info = info
+        elif t == "手动选择":
+            manual_info = info
+    if default_info is None and "节点选择" in proxies:
+        chain, leaf = _resolve_chain(proxies, "节点选择")
+        if leaf:
+            key = "DIRECT" if leaf == "DIRECT" else leaf
+            default_info = {"group": "节点选择", "chain": chain,
+                            "node": chain[-1] if key == "DIRECT" else leaf, "key": key}
+    if manual_info is None and "手动选择" in proxies:
+        chain, leaf = _resolve_chain(proxies, "手动选择")
+        if leaf:
+            key = "DIRECT" if leaf == "DIRECT" else leaf
+            manual_info = {"group": "手动选择", "chain": chain,
+                           "node": chain[-1] if key == "DIRECT" else leaf, "key": key}
+    # 给 groups 排序
+    for e in exits.values():
+        def grank(g):
+            return EGRESS_GROUP_ORDER.index(g) if g in EGRESS_GROUP_ORDER else 999
+        e["groups"].sort(key=lambda g: (grank(g), g))
+    return {"exits": exits, "default": default_info, "manual": manual_info}
+
+
+def _valid_ip(text, family):
+    try:
+        s = (text or "").strip().splitlines()[0].strip()
+        if family == "v4":
+            return str(ipaddress.IPv4Address(s))
+        return str(ipaddress.IPv6Address(s))
+    except Exception:
+        return None
+
+
+def _curl_exit_ip(port, family, direct=False):
+    urls = (["https://ipv4.icanhazip.com", "https://api4.ipify.org"] if family == "v4"
+            else ["https://ipv6.icanhazip.com", "https://api6.ipify.org"])
+    for url in urls:
+        out = run_cmd(
+            ["curl", "-sS", "-m", "4", "-x", "http://127.0.0.1:%d" % port, url],
+            timeout=6,
+        )
+        ip = _valid_ip(out, family)
+        if ip:
+            return ip
+    return None
+
+
+def _probe_one_exit(port, direct=False):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f4 = pool.submit(_curl_exit_ip, port, "v4", direct)
+        f6 = pool.submit(_curl_exit_ip, port, "v6", direct)
+        try:
+            v4 = f4.result(timeout=12)
+        except Exception:
+            v4 = None
+        try:
+            v6 = f6.result(timeout=12)
+        except Exception:
+            v6 = None
+    return v4, v6
+
+
+def _fmt_ip_pair(v4, v6):
+    parts = []
+    if v4:
+        parts.append("IPv4 " + str(v4))
+    if v6:
+        parts.append("IPv6 " + str(v6))
+    return " / ".join(parts) if parts else "IP 未知"
+
+
+def _egress_group_map(payload):
+    m = {}
+    for e in (payload or {}).get("exits") or []:
+        for g in e.get("groups") or []:
+            m[g] = e
+    return m
+
+
+def _notify_egress_changes(prev, cur):
+    """仅出口节点发生变化时推送 PushPlus；出口 IP 单独变化只在页面更新，不通知。"""
+    if not prev or not prev.get("exits") or not cur or not cur.get("exits"):
+        return None
+    oldm, newm = _egress_group_map(prev), _egress_group_map(cur)
+    changes = {}
+    for g in EGRESS_NOTIFY_GROUPS:
+        o, n = oldm.get(g), newm.get(g)
+        if not n:
+            continue
+        # 节点没变就跳过（包括仅 IPv4/IPv6 变化，不推送）
+        if o and o.get("node") == n.get("node"):
+            continue
+        if not (n.get("ipv4") or n.get("ipv6")):
+            continue
+        sig = ((o or {}).get("node"), n.get("node"))
+        changes.setdefault(sig, []).append((g, n))
+    if not changes:
+        return None
+    lines = []
+    summary = []
+    for (onode, nnode), entries in changes.items():
+        groups = "、".join("、".join(dict.fromkeys(g for g, _ in entries)).split("、"))
+        # 同一新节点可能出现在多个组，附加其余组的 IP 时保留该节点的展示
+        first = entries[0][1]
+        gs = "、".join(x for x in EGRESS_NOTIFY_GROUPS if any(g == x for g, _ in entries))
+        ip_txt = _fmt_ip_pair(first.get("ipv4"), first.get("ipv6"))
+        if not onode:
+            line = "- %s：新出口 %s（%s）" % (gs, nnode, ip_txt)
+            sm = "%s → %s（%s）" % (gs, nnode, ip_txt)
+        else:
+            line = "- %s：%s → %s（%s）" % (gs, onode, nnode, ip_txt)
+            sm = "%s：%s → %s（%s）" % (gs, onode, nnode, ip_txt)
+        lines.append(line)
+        summary.append(sm)
+    # 出口节点变化提醒已下线：仅记录日志与页面 last_change，不再推送微信
+    log("EGRESS CHANGE (notify disabled): " + "；".join(summary))
+    return "；".join(summary)
+
+def _egress_payload(plan, cache):
+    now = time.time()
+    for key, e in plan["exits"].items():
+        c = cache.get(key)
+        need = (not c) or (now - c.get("ts", 0) > EGRESS_IP_TTL)
+        if not need:
+            continue
+        old4, old6 = (c or {}).get("v4"), (c or {}).get("v6")
+        err = None
+        if not e["direct"]:
+            try:
+                api("/proxies/" + q(EGRESS_GROUP), "PUT", {"name": e["node"]}, 8)
+                time.sleep(0.2)
+            except Exception as ex:
+                err = str(ex)[:80]
+        if err:
+            cache[key] = {"v4": old4, "v6": old6, "ts": now}
+            continue
+        port = EGRESS_DIRECT_PORT if e["direct"] else EGRESS_PROBE_PORT
+        v4, v6 = _probe_one_exit(port, e["direct"])
+        # 单次探测失败时保留上一次已知值，避免页面闪烁和误报 IP 变化
+        if v4 is None:
+            v4 = old4
+        if v6 is None:
+            v6 = old6
+        cache[key] = {"v4": v4, "v6": v6, "ts": now}
+        log("egress IP %s => v4=%s v6=%s" % (e["node"][:36], v4, v6))
+
+    def sort_key(k):
+        e = plan["exits"][k]
+        if plan["default"] and k == plan["default"]["key"]:
+            return (0, 0, k)
+        if plan["manual"] and k == plan["manual"]["key"]:
+            return (1, 0, k)
+        if e["direct"]:
+            return (3, 0, k)
+        order = EGRESS_GROUP_ORDER
+        ranks = [order.index(g) for g in e.get("groups", []) if g in order]
+        return (2, min(ranks) if ranks else 999, k)
+
+    exits_out = []
+    for key in sorted(plan["exits"].keys(), key=sort_key):
+        e = plan["exits"][key]
+        c = cache.get(key) or {}
+        exits_out.append({
+            "node": e["node"],
+            "direct": e["direct"],
+            "ipv4": c.get("v4"),
+            "ipv6": c.get("v6"),
+            "groups": e.get("groups", []),
+        })
+    return {
+        "updated": int(now),
+        "updated_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        "exits": exits_out,
+        "default": plan.get("default"),
+        "manual": plan.get("manual"),
+    }
+
+
+def _write_egress(payload):
+    tmp = EGRESS_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, EGRESS_FILE)
+        try:
+            os.chmod(EGRESS_FILE, 0o644)
+        except OSError:
+            pass
+    except OSError as ex:
+        log("write egress error: %s" % ex)
+
+
+def egress_loop():
+    """后台线程：持续解析分流出口节点，变更时查询出口 IPv4/IPv6，并在变化时通知。"""
+    sig = None
+    cache = {}
+    last_refresh = 0.0
+    last_err_log = 0.0
+    prev_payload = None
+    try:
+        if os.path.isfile(EGRESS_FILE):
+            with open(EGRESS_FILE, encoding="utf-8") as f:
+                prev_payload = json.load(f)
+    except Exception:
+        prev_payload = None
+    while running:
+        try:
+            plan = build_egress_plan()
+            if plan.get("exits"):
+                newsig = json.dumps(plan, sort_keys=True, ensure_ascii=False)
+                if newsig != sig or (time.time() - last_refresh > EGRESS_IP_TTL):
+                    payload = _egress_payload(plan, cache)
+                    if prev_payload and prev_payload.get("exits"):
+                        change = _notify_egress_changes(prev_payload, payload)
+                        if change:
+                            payload["last_change"] = {
+                                "ts": int(time.time()),
+                                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "text": change,
+                            }
+                        elif prev_payload.get("last_change"):
+                            payload["last_change"] = prev_payload["last_change"]
+                    _write_egress(payload)
+                    prev_payload = payload
+                    sig = newsig
+                    last_refresh = time.time()
+        except Exception as ex:
+            now = time.time()
+            if now - last_err_log > 300:
+                log("egress loop error: %s" % ex)
+                last_err_log = now
+        sleep_interruptible(EGRESS_CHECK_INTERVAL)
+
+
+# ===== 机场订阅健康度与关键分流服务巡检 =====
+def _write_json_atomic(path, payload):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o644)
+        except OSError:
+            pass
+        return True
+    except OSError as ex:
+        log("write %s error: %s" % (path, ex))
+        return False
+
+
+def _provider_traffic(info):
+    if not isinstance(info, dict):
+        return None
+    try:
+        up = int(info.get("Upload") or 0)
+        down = int(info.get("Download") or 0)
+        total = int(info.get("Total") or 0)
+        exp = info.get("Expire") or 0
+        exp = int(exp)
+    except (TypeError, ValueError):
+        return None
+    used = up + down
+    percent = round(used / total, 4) if total > 0 else None
+    days_left = None
+    expire_str = "永不过期"
+    if exp:
+        if exp > 10 ** 11:
+            exp = exp / 1000.0
+        days_left = int(math.ceil((exp - time.time()) / 86400.0))
+        expire_str = time.strftime("%Y-%m-%d", time.localtime(exp))
+    return {
+        "upload": up, "download": down, "used": used, "total": total,
+        "percent": percent, "expire": exp, "expire_str": expire_str,
+        "days_left": days_left,
+    }
+
+
+def _collect_provider_items():
+    raw = api("/providers/proxies", timeout=10).get("providers") or {}
+    items = []
+    if not isinstance(raw, dict):
+        return items
+    for name, v in raw.items():
+        if not isinstance(v, dict):
+            continue
+        if v.get("type") != "Proxy":
+            continue
+        if v.get("vehicleType") not in AIRPORT_VEHICLES:
+            continue
+        ps = v.get("proxies") or []
+        total = len(ps)
+        if total <= 0:
+            continue
+        alive = sum(1 for x in ps if isinstance(x, dict) and x.get("alive"))
+        items.append({
+            "name": name,
+            "alive": alive,
+            "total": total,
+            "ratio": round(alive / total, 3),
+            "updated_at": v.get("updatedAt") or "",
+            "traffic": _provider_traffic(v.get("subscriptionInfo")),
+            "status": "ok",
+            "note": "",
+        })
+    items.sort(key=lambda x: x["name"])
+    return items
+
+
+def multi_low_min(n_total):
+    # 按当前实际机场数 N 自适应计算多家偏低的最少家数：N<2 不启用；否则 min(N, max(2, ceil(N*0.4)))
+    n = int(n_total or 0)
+    if n < 2:
+        return 2
+    return min(n, max(2, int(math.ceil(n * PROVIDERS_SPOTCHECK_MIN_RATIO))))
+
+
+def core_uptime_seconds():
+    """返回 mihomo/clash 内核进程已运行秒数（找不到或读取失败返回 None）。"""
+    try:
+        up = float(open("/proc/uptime").read().split()[0])
+        hz = float(os.sysconf("SC_CLK_TCK"))
+        pids = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % entry, "rb") as f:
+                    argv = f.read().split(b"\x00")
+            except OSError:
+                continue
+            if not argv or not argv[0]:
+                continue
+            base = os.path.basename(argv[0].decode("utf-8", "replace"))
+            if base in ("clash", "clash_meta", "mihomo") and b"-f" in argv:
+                pids.append(int(entry))
+        if not pids:
+            return None
+        pid = max(pids)
+        st = open("/proc/%d/stat" % pid).read()
+        rest = st[st.rfind(")") + 2:].split()
+        start_ticks = float(rest[19])  # 第 22 列 starttime，去掉 pid/comm 后索引为 19
+        return max(0.0, up - start_ticks / hz)
+    except Exception:
+        return None
+
+
+class HcLock(object):
+    """非阻塞健康检查互斥锁：保证 providers_loop 补测与定向洗白任意时刻最多一家在测。"""
+
+    def __init__(self):
+        self.fd = None
+
+    def __enter__(self):
+        try:
+            self.fd = open(HC_LOCK_FILE, "w")
+            fcntl.flock(self.fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except Exception:
+            self._close()
+            return False
+
+    def __exit__(self, *args):
+        self._close()
+        return False
+
+    def _close(self):
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self.fd.close()
+            except Exception:
+                pass
+            self.fd = None
+
+
+def _read_wash_state():
+    try:
+        with open(WASH_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_wash_state(d):
+    try:
+        _write_json_atomic(WASH_FILE, d)
+    except Exception:
+        pass
+
+
+def _wash_is_running():
+    d = _read_wash_state()
+    if not d.get("running"):
+        return False
+    # 防死锁：若洗白状态超过 240 秒未刷新心跳，视为已中断
+    hb = float(d.get("heartbeat") or d.get("started") or 0)
+    return (time.time() - hb) < 240
+
+
+def _wash_public_summary():
+    d = _read_wash_state()
+    if not d:
+        return {}
+    return {
+        "running": bool(d.get("running")) and _wash_is_running(),
+        "reason": d.get("reason") or "",
+        "started_str": d.get("started_str") or "",
+        "finished_str": d.get("finished_str") or "",
+        "total_planned": d.get("total_planned") or 0,
+        "done_count": d.get("done_count") or 0,
+        "results": (d.get("results") or [])[-10:],
+    }
+
+
+def _wan_busy_redialing():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            st = json.load(f)
+        return st.get("status") in ("redialing", "wan_down", "warmup")
+    except Exception:
+        return False
+
+
+def _provider_alive_counts(name):
+    try:
+        r = api("/providers/proxies/" + q(name), timeout=10)
+        ps = r.get("proxies") or []
+        total = len(ps)
+        alive = sum(1 for x in ps if isinstance(x, dict) and x.get("alive"))
+        return alive, total
+    except Exception:
+        return None, 0
+
+
+def providers_loop():
+    # 后台线程：监控各机场 provider 存活率、订阅流量/到期，异常时串行补测并防抖告警
+    low_counts = {}
+    recover_counts = {}
+    alert_state = {}
+    hc_last = {}
+    notice_days = {}
+    last_err_log = 0.0
+    multi_low_count = 0
+    multi_recover_count = 0
+    multi_alert_active = False
+    core_up_prev = None
+    sleep_interruptible(10)
+    while running:
+        try:
+            cu = core_uptime_seconds()
+            if cu is not None and core_up_prev is not None and cu < core_up_prev - 30:
+                # 内核刚发生过重启：清空重启前累积的低存活轮数与补测冷却，避免旧状态误报
+                log("core restart detected in providers_loop (uptime %.0f -> %.0f), reset low/hc counters" % (core_up_prev, cu))
+                hc_last.clear()
+                low_counts.clear()
+                recover_counts.clear()
+            if cu is not None:
+                core_up_prev = cu
+            core_settling = (cu is not None and cu < WASH_CORE_SETTLE)
+            wash_active = _wash_is_running()
+
+            items = _collect_provider_items()
+            if items:
+                names = set(x["name"] for x in items)
+                for x in items:
+                    name = x["name"]
+                    if x["ratio"] < PROVIDERS_LOW_RATIO and not core_settling and not wash_active:
+                        low_counts[name] = int(low_counts.get(name, 0)) + 1
+                        recover_counts[name] = 0
+                    else:
+                        low_counts[name] = 0
+                        recover_counts[name] = int(recover_counts.get(name, 0)) + 1
+
+                def _multi_low(total_low, n_total):
+                    return int(n_total) >= 2 and int(total_low) >= multi_low_min(n_total)
+
+                low_total = sum(1 for x in items if x["ratio"] < PROVIDERS_LOW_RATIO)
+                multi_low = _multi_low(low_total, len(items))
+
+                # 每轮最多一家且串行补测；内核稳定期/定向洗白进行中让位；全局 HcLock 防并发
+                if low_total > 0 and not core_settling and not wash_active:
+                    now = time.time()
+                    candidates = sorted([x for x in items if x["ratio"] < PROVIDERS_LOW_RATIO],
+                                        key=lambda it: it["ratio"])
+                    hc_done = False
+                    for x in candidates:
+                        name = x["name"]
+                        if now - float(hc_last.get(name, 0)) <= PROVIDER_HC_COOLDOWN:
+                            continue
+                        log("provider low %s %d/%d, auto healthcheck" % (name, x["alive"], x["total"]))
+                        with HcLock() as got_hc:
+                            if not got_hc:
+                                log("provider healthcheck skipped: another healthcheck holds lock")
+                                break
+                            try:
+                                api("/providers/proxies/%s/healthcheck?timeout=8000&url=%s"
+                                    % (q(name), urllib.parse.quote(TEST_URL, safe="")), timeout=120)
+                                hc_last[name] = now
+                                hc_done = True
+                            except Exception as ex:
+                                # 失败只设较短退避（180 秒后允许重试），避免一次失败锁死 15 分钟
+                                hc_last[name] = now - PROVIDER_HC_COOLDOWN + 180
+                                log("provider healthcheck %s error: %s" % (name, ex))
+                        break
+                    if hc_done:
+                        fresh = {x["name"]: x for x in _collect_provider_items()}
+                        for x in items:
+                            if x["name"] in fresh:
+                                f = fresh[x["name"]]
+                                x.update({"alive": f["alive"], "total": f["total"],
+                                          "ratio": f["ratio"], "updated_at": f["updated_at"],
+                                          "traffic": f["traffic"]})
+                                if x["ratio"] >= PROVIDERS_LOW_RATIO:
+                                    low_counts[x["name"]] = 0
+                        low_total = sum(1 for x in items if x["ratio"] < PROVIDERS_LOW_RATIO)
+                        multi_low = _multi_low(low_total, len(items))
+
+                if multi_low:
+                    multi_low_count += 1
+                    multi_recover_count = 0
+                else:
+                    multi_low_count = 0
+                    if multi_alert_active:
+                        multi_recover_count += 1
+
+                if not multi_alert_active and multi_low_count >= PROVIDERS_MULTI_LOW_ROUNDS:
+                    multi_alert_active = True
+                    lows = [x for x in items if x["ratio"] < PROVIDERS_LOW_RATIO]
+                    md = ["### 多家机场存活持续偏低",
+                          "- 时间：" + time.strftime("%Y-%m-%d %H:%M:%S"),
+                          "- 偏低家数：%d/%d（已连续 %d 轮确认）" % (low_total, len(items), multi_low_count)]
+                    for it in lows:
+                        md.append("- %s：%s/%s（%d%%）" % (it["name"], it["alive"], it["total"], round(it["ratio"] * 100)))
+                    md.append("- 提示：多家同时持续偏低，可结合页面「当前会话质量」判断是否为运营商方向拥塞或机场共同入口异常")
+                    notify_kind("provider_alert", "多家机场存活持续偏低（%d家）" % low_total, "\n".join(md))
+                    log("provider MULTI ALERT count=%d rounds=%d" % (low_total, multi_low_count))
+                elif multi_alert_active and not multi_low and multi_recover_count >= 2:
+                    multi_alert_active = False
+                    multi_recover_count = 0
+                    notify_kind("provider_alert",
+                                "机场存活整体偏低已解除",
+                                "### 机场存活整体偏低已解除\n- 时间：%s\n- 当前仍低于阈值的机场：%d 家\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), low_total))
+                    log("provider MULTI RECOVER")
+
+                for x in items:
+                    name = x["name"]
+                    notes = []
+                    prev = alert_state.get(name)
+                    ratio_low = x["ratio"] < PROVIDERS_LOW_RATIO
+
+                    if prev == "alert":
+                        if ratio_low or x["ratio"] < PROVIDERS_RECOVER_RATIO or int(recover_counts.get(name, 0)) < PROVIDERS_RECOVER_ROUNDS:
+                            st = "alert"
+                            notes.append("存活率偏低（持续确认中）" if ratio_low else "存活率回升中，待稳定确认")
+                        else:
+                            st = "ok"
+                    elif ratio_low:
+                        if multi_low:
+                            st = "warn"
+                            notes.append("多家同时偏低（%d家），可能是链路瞬时波动或批量测速，合并观察" % low_total)
+                        elif int(low_counts.get(name, 0)) >= PROVIDERS_LOW_ROUNDS:
+                            st = "alert"
+                            notes.append("存活率连续 %d 轮低于 %.0f%%" % (PROVIDERS_LOW_ROUNDS, PROVIDERS_LOW_RATIO * 100))
+                        else:
+                            st = "warn"
+                            notes.append("本轮偏低（第 %d/%d 轮），观察中" % (int(low_counts.get(name, 0)), PROVIDERS_LOW_ROUNDS))
+                    else:
+                        st = "ok"
+
+                    tr = x.get("traffic") or {}
+                    if tr.get("percent") is not None and tr["percent"] >= PROVIDER_TRAFFIC_WARN:
+                        notes.append("订阅流量已用 %.0f%%" % (tr["percent"] * 100))
+                    if tr.get("days_left") is not None and tr["days_left"] <= PROVIDER_EXPIRE_DAYS:
+                        notes.append("订阅 %s 到期" % tr.get("expire_str", "即将"))
+                    x["status"] = st
+                    x["note"] = "；".join(notes)
+
+                    prev = alert_state.get(name)
+                    if st == "alert" and prev != "alert":
+                        alert_state[name] = "alert"
+                        notify_kind(
+                            "provider_alert",
+                            "机场节点存活异常：%s" % name,
+                            "### 机场节点存活异常\n"
+                            "- 时间：%s\n- 机场：%s\n- 存活：%s/%s（%d%%）\n"
+                            "- 已持续 %d 轮低于阈值（已尝试自动补测，受频率限制）\n"
+                            "- 如仅此一家偏低，多为机场侧问题；多家同时偏低已改为合并观察\n"
+                            % (time.strftime("%Y-%m-%d %H:%M:%S"), name, x["alive"], x["total"],
+                               round(x["ratio"] * 100), PROVIDERS_LOW_ROUNDS),
+                        )
+                        log("provider ALERT %s %d/%d" % (name, x["alive"], x["total"]))
+                    elif st == "ok" and prev == "alert":
+                        alert_state[name] = "ok"
+                        notify_kind(
+                            "provider_alert",
+                            "机场节点已恢复：%s" % name,
+                            "### 机场节点存活恢复\n- 时间：%s\n- 机场：%s\n- 存活：%s/%s（%d%%）\n"
+                            % (time.strftime("%Y-%m-%d %H:%M:%S"), name, x["alive"], x["total"],
+                               round(x["ratio"] * 100)),
+                        )
+                        log("provider RECOVER %s" % name)
+
+                    today = today_str()
+                    if tr.get("percent") is not None and tr["percent"] >= PROVIDER_TRAFFIC_WARN:
+                        key = (name, today, "traffic")
+                        if key not in notice_days:
+                            notice_days[key] = True
+                            notify(
+                                "机场订阅流量提醒：%s" % name,
+                                "### 机场订阅流量已用超 %.0f%%\n- 时间：%s\n- 机场：%s\n- 已用：%s / %s\n"
+                                % (PROVIDER_TRAFFIC_WARN * 100, time.strftime("%Y-%m-%d %H:%M:%S"),
+                                   name, "%.1f GB" % (tr["used"] / 1e9),
+                                   "%.1f GB" % (tr["total"] / 1e9) if tr["total"] else "--"),
+                            )
+                    if tr.get("days_left") is not None and tr["days_left"] <= PROVIDER_EXPIRE_DAYS:
+                        key = (name, today, "expire")
+                        if key not in notice_days:
+                            notice_days[key] = True
+                            notify(
+                                "机场订阅即将到期：%s" % name,
+                                "### 机场订阅即将到期\n- 时间：%s\n- 机场：%s\n- 到期日：%s（剩余 %s 天）\n"
+                                % (time.strftime("%Y-%m-%d %H:%M:%S"), name,
+                                   tr.get("expire_str", "?"), tr.get("days_left")),
+                            )
+
+                for k in list(low_counts):
+                    if k not in names:
+                        low_counts.pop(k, None)
+                        recover_counts.pop(k, None)
+                        alert_state.pop(k, None)
+                        hc_last.pop(k, None)
+                payload = {
+                    "updated": int(time.time()),
+                    "updated_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "providers": items,
+                    "wash": _wash_public_summary(),
+                }
+                _write_json_atomic(PROVIDERS_FILE, payload)
+        except Exception as ex:
+            now = time.time()
+            if now - last_err_log > 300:
+                log("providers loop error: %s" % ex)
+                last_err_log = now
+        sleep_interruptible(PROVIDERS_CHECK_INTERVAL)
+
+
+
+def _run_wash_campaign(reason, cands, wash_last, bypass_cd=False):
+    """串行执行一场定向洗白；返回是否完整跑完（未因重拨/停机中断）。"""
+    t0 = time.time()
+    planned_names = [x["name"] for x in cands]
+    results = []
+    wstate = {
+        "running": True,
+        "reason": reason,
+        "started": int(t0),
+        "started_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
+        "heartbeat": int(t0),
+        "total_planned": len(planned_names),
+        "done_count": 0,
+        "results": results,
+    }
+    _write_wash_state(wstate)
+    log("wash campaign start reason=%s candidates=%s" % (reason, ",".join(planned_names)))
+    interrupted = False
+
+    for idx, x in enumerate(cands):
+        if not running or _wan_busy_redialing():
+            interrupted = True
+            break
+        name = x["name"]
+        # 洗白前再读一次最新上报存活率，若已被定时健康检查恢复则跳过，节省流量与连接冲击
+        ba, bt = _provider_alive_counts(name)
+        if bt <= 0:
+            continue
+        if float(ba) / bt >= WASH_TRIGGER_RATIO:
+            log("wash skip %s already healthy %d/%d" % (name, ba, bt))
+            continue
+
+        # 与 providers_loop 的单家补测共享 HcLock；若锁被占，最多等 3 次 x 15 秒
+        acquired = False
+        for _try in range(4):
+            if not running:
+                interrupted = True
+                break
+            lk = HcLock()
+            if lk.__enter__():
+                acquired = True
+                break
+            sleep_interruptible(15)
+        if interrupted or not acquired:
+            if not acquired:
+                log("wash skip %s healthcheck lock busy" % name)
+            if interrupted:
+                break
+            continue
+
+        try:
+            err_msg = ""
+            try:
+                api("/providers/proxies/%s/healthcheck?timeout=8000&url=%s"
+                    % (q(name), urllib.parse.quote(TEST_URL, safe="")), timeout=150)
+            except Exception as ex:
+                err_msg = str(ex)[:120]
+        finally:
+            lk.__exit__(None, None, None)
+
+        wash_last[name] = time.time()
+        aa, at = _provider_alive_counts(name)
+        if at <= 0:
+            at = bt
+            aa = ba
+        rec = {
+            "provider": name,
+            "before_alive": ba,
+            "before_total": bt,
+            "after_alive": aa,
+            "after_total": at,
+            "error": err_msg,
+        }
+        results.append(rec)
+        wstate["heartbeat"] = int(time.time())
+        wstate["done_count"] = len(results)
+        wstate["results"] = list(results)
+        _write_wash_state(wstate)
+        log("wash %s before=%d/%d after=%d/%d err=%s" % (name, ba, bt, aa, at, err_msg or "-"))
+
+        if idx < len(cands) - 1 and running and not _wan_busy_redialing():
+            sleep_interruptible(WASH_BETWEEN_DELAY)
+
+    wstate["running"] = False
+    wstate["interrupted"] = interrupted
+    wstate["finished"] = int(time.time())
+    wstate["finished_str"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
+    wstate["results"] = list(results)
+    _write_wash_state(wstate)
+
+    if results:
+        parts = []
+        for r in results:
+            if r["before_alive"] != r["after_alive"] or r["after_alive"] * 100 < r["after_total"] * 60:
+                parts.append("%s %d/%d→%d/%d" % (r["provider"], r["before_alive"], r["before_total"], r["after_alive"], r["after_total"]))
+        if not parts:
+            parts = ["%d 家复测后仍偏低（维持真实低存活）" % len(results)]
+        txt = "%s%s完成：%s" % (reason, "（中断提前结束）" if interrupted else "", "、".join(parts[:6]))
+        if len(parts) > 6:
+            txt += " 等 %d 项" % len(parts)
+        log(txt)
+        add_history("info", txt)
+        try:
+            save_state()
+        except Exception:
+            pass
+    return not interrupted
+
+
+def provider_wash_loop():
+    """后台串行定向洗白线程：消除内核重启/测速风暴残留的假阴性 alive=false，严格限频不并发。"""
+    last_campaign_ts = 0.0
+    last_restart_wash_ts = 0.0
+    restart_wash_rounds = 0
+    wash_last = {}
+    core_up_prev = None
+    sleep_interruptible(25)
+
+    while running:
+        try:
+            now = time.time()
+            cu = core_uptime_seconds()
+            if cu is not None and core_up_prev is not None and cu < core_up_prev - 30:
+                # 新一轮内核启动：清空本场冷却记忆，允许重启恢复洗白重新计数
+                restart_wash_rounds = 0
+                last_restart_wash_ts = 0.0
+                wash_last.clear()
+                log("provider_wash_loop: core restart detected (uptime %.0f -> %.0f)" % (core_up_prev, cu))
+            if cu is not None:
+                core_up_prev = cu
+
+            if not _wan_busy_redialing():
+                items = _collect_provider_items()
+                lows = [x for x in items if x["ratio"] < WASH_TRIGGER_RATIO]
+                reason = None
+                bypass_cd = False
+
+                # 1) 内核重启恢复洗白：内核稳定满 150 秒后，若有 >=2 家上报 <60%，优先串行洗白
+                if (cu is not None and WASH_CORE_SETTLE <= cu <= WASH_POST_RESTART_WINDOW
+                        and restart_wash_rounds < WASH_RESTART_MAX_ROUNDS
+                        and now - last_restart_wash_ts >= (0 if restart_wash_rounds == 0 else WASH_RESTART_ROUND_GAP)
+                        and len(lows) >= 2):
+                    reason = "内核重启后存活恢复洗白"
+                    bypass_cd = True
+
+                # 2) 常规多家偏低定向洗白：上报 <60% 的家数达到自适应门槛（与 multi_low 口径一致）
+                if (not reason and now - last_campaign_ts >= WASH_CAMPAIGN_COOLDOWN
+                        and len(items) >= 2 and len(lows) >= multi_low_min(len(items))):
+                    reason = "多家机场上报存活偏低定向洗白"
+
+                if reason:
+                    now = time.time()
+                    cands = []
+                    for x in sorted(lows, key=lambda it: it["ratio"]):
+                        nm = x["name"]
+                        if not bypass_cd and now - float(wash_last.get(nm, 0)) < WASH_PER_PROVIDER_COOLDOWN:
+                            continue
+                        cands.append(x)
+                        if len(cands) >= WASH_MAX_PER_CAMPAIGN:
+                            break
+                    if cands:
+                        last_campaign_ts = now
+                        if bypass_cd:
+                            restart_wash_rounds += 1
+                            last_restart_wash_ts = now
+                        _run_wash_campaign(reason, cands, wash_last, bypass_cd=bypass_cd)
+        except Exception as ex:
+            log("provider wash loop error: %s" % ex)
+            try:
+                d = _read_wash_state()
+                if d.get("running"):
+                    d["running"] = False
+                    d["error"] = str(ex)[:120]
+                    _write_wash_state(d)
+            except Exception:
+                pass
+        sleep_interruptible(30)
+
+
+def _probe_service(it):
+    name, group, url = it
+    try:
+        out = run_cmd(
+            ["curl", "-sS", "-4", "--noproxy", "", "-o", "/dev/null",
+             "-x", get_mixed_proxy(), "-m", "8", "--connect-timeout", "4",
+             "-w", "%{http_code} %{time_total} %{remote_ip}", url],
+            timeout=11,
+        ).strip()
+    except Exception:
+        out = ""
+    code, delay_ms, remote_ip = "000", None, ""
+    parts = out.split()
+    if len(parts) >= 3:
+        code = parts[0] or "000"
+        try:
+            delay_ms = int(round(float(parts[1]) * 1000))
+        except Exception:
+            delay_ms = None
+        remote_ip = parts[2]
+    if code == "000" or code.startswith("5"):
+        st = "fail"
+    elif code in ("403", "429", "451"):
+        st = "warn"
+    elif code.startswith("2") or code.startswith("3") or code == "401":
+        st = "ok"
+    else:
+        st = "warn"
+    return {"name": name, "group": group, "url": url, "code": code,
+            "delay_ms": delay_ms, "remote_ip": remote_ip, "status": st}
+
+
+def services_loop():
+    """后台线程：每 10 分钟通过代理端口检查关键分流服务的可用性，仅提醒不切换。"""
+    fail_counts = {}
+    alerted = {}
+    last_err_log = 0.0
+    sleep_interruptible(12)
+    while running:
+        try:
+            proxies = api("/proxies", timeout=8).get("proxies") or {}
+            groups = {}
+            for _, group, _u in SERVICE_PROBES:
+                if group in proxies:
+                    chain, leaf = _resolve_chain(proxies, group)
+                    groups[group] = {"chain": chain, "exit": leaf or (proxies[group].get("now") or "-")}
+            rows = []
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [(it, pool.submit(_probe_service, it)) for it in SERVICE_PROBES if it[1] in groups]
+                for it, fut in futs:
+                    try:
+                        r = fut.result(timeout=15)
+                    except Exception as ex:
+                        r = {"name": it[0], "group": it[1], "url": it[2], "code": "000",
+                             "delay_ms": None, "remote_ip": "", "status": "fail"}
+                    r["checked"] = time.strftime("%H:%M:%S")
+                    g = groups.get(r["group"], {})
+                    r["exit"] = g.get("exit") or "-"
+                    r["chain"] = g.get("chain") or []
+                    rows.append(r)
+            for r in rows:
+                name = r["name"]
+                if r["status"] == "ok":
+                    fail_counts[name] = 0
+                    if alerted.get(name):
+                        alerted[name] = False
+                        notify(
+                            "分流服务巡检恢复：%s" % name,
+                            "### 分流服务巡检恢复\n- 时间：%s\n- 服务：%s（分组 %s）\n- 出口：%s\n- 状态：HTTP %s · %s ms\n"
+                            % (time.strftime("%Y-%m-%d %H:%M:%S"), name, r["group"],
+                               r["exit"], r["code"], r["delay_ms"]),
+                        )
+                        log("service RECOVER %s %s" % (name, r["code"]))
+                else:
+                    fail_counts[name] = int(fail_counts.get(name, 0)) + 1
+                    if fail_counts[name] >= 2 and not alerted.get(name):
+                        alerted[name] = True
+                        reason = "网络不可达/超时" if r["status"] == "fail" else "疑似风控/限流（HTTP %s）" % r["code"]
+                        notify(
+                            "分流服务巡检异常：%s" % name,
+                            "### 分流服务巡检异常\n- 时间：%s\n- 服务：%s（分组 %s）\n- 出口：%s\n- 现象：%s（HTTP %s，%s ms）\n- 说明：仅提醒，不自动切换分组\n"
+                            % (time.strftime("%Y-%m-%d %H:%M:%S"), name, r["group"],
+                               r["exit"], reason, r["code"], r["delay_ms"]),
+                        )
+                        log("service ALERT %s status=%s code=%s exit=%s" % (name, r["status"], r["code"], r["exit"]))
+                if r["status"] == "warn":
+                    r["failure_rounds"] = fail_counts[name]
+            payload = {
+                "updated": int(time.time()),
+                "updated_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "services": rows,
+            }
+            _write_json_atomic(SERVICES_FILE, payload)
+        except Exception as ex:
+            now = time.time()
+            if now - last_err_log > 300:
+                log("services loop error: %s" % ex)
+                last_err_log = now
+        sleep_interruptible(SERVICES_CHECK_INTERVAL)
+
+
+# ===== 状态与历史 =====
+def today_str():
+    return time.strftime("%Y-%m-%d")
+
+
+def new_state():
+    now = time.time()
+    return {
+        "updated": 0,
+        "updated_str": "",
+        "status": "starting",
+        "status_text": "启动中",
+        "threshold": 5,
+        "sample_size": TARGET_SAMPLES,
+        "success": None,
+        "ratio": None,
+        "last_probe": None,
+        "trend": [],
+        "consecutive_fails": 0,
+        "wan": {},
+        "ping": {},
+        "signal": {},
+        "current": {},
+        "providers": [],
+        "notify": dict(DEFAULT_NOTIFY_PREFS),
+        "domestic": {"ok": None, "delay": None},
+        "today": {"date": today_str(), "redials": 0, "probes": 0, "bad_rounds": 0,
+                  "max_redials": MAX_PER_DAY},
+        "incident": {"redials": 0, "max": MAX_PER_INCIDENT},
+        "give_up_until": 0,
+        "pause_until": 0,
+        "pause_bad_logged": False,
+        "next_probe": 0,
+        "last_redial": None,
+        "history": [],
+        "config": {
+            "check_interval": CHECK_INTERVAL,
+            "confirm_delay": CONFIRM_DELAY,
+            "warmup_seconds": WARMUP_SECONDS,
+            "target_samples": TARGET_SAMPLES,
+            "max_samples": MAX_SAMPLES,
+            "pass_ratio": PASS_RATIO,
+            "max_per_incident": MAX_PER_INCIDENT,
+            "max_per_day": MAX_PER_DAY,
+            "giveup_cooldown": GIVEUP_COOLDOWN,
+            "test_timeout_ms": TEST_TIMEOUT_MS,
+        },
+        "guard": {"pid": os.getpid(), "started": int(now)},
+    }
+
+
+def load_state():
+    global state
+    state = new_state()
+    try:
+        if os.path.isfile(STATE_FILE):
+            with open(STATE_FILE, encoding="utf-8") as f:
+                old = json.load(f)
+            if isinstance(old, dict):
+                for k in ("history", "trend", "today", "last_probe", "wan", "ping",
+                          "signal", "current", "providers", "last_redial", "domestic",
+                          "pause_until", "pause_bad_logged"):
+                    if k in old:
+                        state[k] = old[k]
+                if not isinstance(state.get("today"), dict) or state["today"].get("date") != today_str():
+                    state["today"] = new_state()["today"]
+                # 去掉历史里连续重复的事件（例如多次重启产生的启动记录）
+                ded, prev = [], None
+                for ev in (state.get("history") or []):
+                    key = (ev.get("type"), ev.get("text"))
+                    if key == prev:
+                        continue
+                    ded.append(ev)
+                    prev = key
+                state["history"] = ded[:80]
+                state["today"]["max_redials"] = MAX_PER_DAY
+                state["incident"] = {"redials": 0, "max": MAX_PER_INCIDENT}
+    except Exception:
+        state = new_state()
+    state["config"] = new_state()["config"]
+    state["guard"] = {"pid": os.getpid(), "started": int(time.time())}
+
+
+def ensure_day():
+    today = today_str()
+    if not isinstance(state.get("today"), dict) or state["today"].get("date") != today:
+        state["today"] = {"date": today, "redials": 0, "probes": 0, "bad_rounds": 0,
+                          "max_redials": MAX_PER_DAY, "cap_notified": False}
+        state["trend"] = []
+        add_history("info", "新的一天，今日重拨额度已重置")
+
+
+def save_state(status=None, status_text=None):
+    if status is not None:
+        state["status"] = status
+    if status_text is not None:
+        state["status_text"] = status_text
+    now = time.time()
+    state["updated"] = int(now)
+    state["updated_str"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    state["notify"] = load_notify_prefs()
+    _cs = wg_push.channel_status()
+    state["notify_channel"] = _cs["notify_channel"]
+    state["pushplus"] = _cs["pushplus"]
+    state["dingtalk"] = _cs["dingtalk"]
+    state["use_bridge"] = _cs["use_bridge"]
+    state["mixed_proxy"] = get_mixed_proxy()
+    state["guard"] = {"pid": os.getpid(), "started": state.get("guard", {}).get("started", int(now))}
+    tmp = STATE_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, STATE_FILE)
+        try:
+            os.chmod(STATE_FILE, 0o644)
+        except OSError:
+            pass
+    except OSError as ex:
+        log("save_state error: %s" % ex)
+
+
+def add_history(kind, text):
+    now = time.time()
+    hist = state.setdefault("history", [])
+    if hist and hist[0].get("type") == kind and hist[0].get("text") == text:
+        return
+    hist.insert(0, {
+        "ts": int(now),
+        "time": time.strftime("%m-%d %H:%M:%S", time.localtime(now)),
+        "type": kind,
+        "text": text,
+    })
+    state["history"] = hist[:80]
+
+
+# ===== 节点质检 =====
+def get_probe_members():
+    try:
+        d = api("/proxies/" + q(PROBE_GROUP), timeout=8)
+        return d.get("all") or []
+    except Exception:
+        return []
+
+
+UDP_TYPES = {"hysteria", "hysteria2", "hy2", "tuic"}
+NON_NODE_TYPES = {"selector", "urltest", "url-test", "fallback", "loadbalance", "load-balance", "relay", "direct", "reject", "pass", "compatible"}
+STRATA_QUOTA = (("udp", 2), ("v6", 2), ("tcp", 4))
+def norm_type(proxy):
+    return str((proxy or {}).get("type") or "").strip().lower()
+_SERVER_MAP=None
+def _scalar(v):
+    v=v.strip().rstrip(",")
+    if len(v)>=2 and v[0]==v[-1] and v[0] in "\"'": v=v[1:-1]
+    return v.strip()
+def _parse_servers(path,provider,out,byname):
+    try: lines=open(path,encoding="utf-8",errors="ignore").read().splitlines()
+    except OSError: return
+    name=server=None
+    def flush():
+        if name and server:
+            out[(provider,name)]=server
+            byname.setdefault(name,set()).add(server)
+    for raw in lines:
+        s=raw.strip()
+        if s.startswith("- "):
+            flush(); name=server=None; s=s[2:].strip()
+            if s.startswith("{"):
+                m=re.search(r"name\s*:\s*([^,}]+)",s)
+                name=_scalar(m.group(1)) if m else None
+                m=re.search(r"server\s*:\s*([^,}]+)",s)
+                server=_scalar(m.group(1)) if m else None
+                continue
+        m=re.match(r"(name|server)\s*:\s*(.+)$",s)
+        if m:
+            if m.group(1)=="name": name=_scalar(m.group(2))
+            else: server=_scalar(m.group(2))
+    flush()
+def _server_map():
+    global _SERVER_MAP
+    if _SERVER_MAP is not None and time.time() - _SERVER_MAP[0] < SERVER_MAP_TTL:
+        return _SERVER_MAP[1], _SERVER_MAP[2]
+    out={}; byname={}; paths={}; cfg=""
+    try: cfg=subprocess.check_output(["uci","-q","get","openclash.config.config_path"],text=True).strip()
+    except Exception: pass
+    if cfg and os.path.exists(cfg):
+        sec=False; cur=None
+        for raw in open(cfg,encoding="utf-8",errors="ignore"):
+            if raw.startswith("proxy-providers:"): sec=True; continue
+            if sec and raw[:1] not in (" ","\t","\n"): sec=False
+            if not sec: continue
+            s=raw.strip()
+            if raw.startswith("  ") and not raw.startswith("   ") and s.endswith(":"): cur=_scalar(s[:-1])
+            elif s.startswith("path:") and cur: paths[cur]=_scalar(s[5:])
+        _parse_servers(cfg,"",out,byname)
+    for prov,path in paths.items():
+        if not os.path.isabs(path): path=os.path.normpath(os.path.join("/etc/openclash",path))
+        _parse_servers(path,prov,out,byname)
+    if not paths and os.path.isdir("/etc/openclash/proxy_provider"):
+        for fn in os.listdir("/etc/openclash/proxy_provider"):
+            if fn.endswith(".yaml"): _parse_servers(os.path.join("/etc/openclash/proxy_provider",fn),fn[:-5],out,byname)
+    _SERVER_MAP=(time.time(), out, byname); return out, byname
+def is_v6_server(server):
+    s=str(server or "").strip().strip("[]").lower()
+    if not s: return False
+    try: return ipaddress.ip_address(s).version==6
+    except ValueError: pass
+    return bool(re.search(r"(^|[.-])(ipv6|v6)([.-]|$)",s))
+def node_stratum(proxy,provider=None):
+    out,byname=_server_map(); name=proxy.get("name")
+    bare=name[len(provider)+1:] if provider and name.startswith(provider+"-") else name
+    server=out.get((provider,name)) or out.get((provider,bare)) or out.get(("",bare))
+    servers={server} if server else (byname.get(name,set()) or byname.get(bare,set()))
+    if servers and all(is_v6_server(s) for s in servers): return "v6"
+    if re.search(r"(?i)(^|[^a-z0-9])(ipv6|v6)([^0-9]|$)",name or ""): return "v6"
+    if norm_type(proxy) in UDP_TYPES: return "udp"
+    return "tcp"
+def scaled_quota(n_airports):
+    target=TARGET_SAMPLES if n_airports<=TARGET_SAMPLES else min(MAX_SAMPLES,n_airports)
+    raw=[(k,target*q/TARGET_SAMPLES) for k,q in STRATA_QUOTA]
+    quota={k:int(v) for k,v in raw}; rem=target-sum(quota.values())
+    order=sorted(range(len(raw)),key=lambda i:(-(raw[i][1]-int(raw[i][1])),i))
+    for i in order[:rem]: quota[raw[i][0]]+=1
+    return target,quota
+def build_sample_plan(airports,members):
+    pool={"udp":[],"v6":[],"tcp":[]}; seen=set()
+    for ap in airports:
+        for proxy in ap.get("proxies") or []:
+            name=proxy.get("name"); t=norm_type(proxy)
+            if not name or name in seen or t in NON_NODE_TYPES or name not in members: continue
+            seen.add(name); st=node_stratum(proxy,ap.get("name"))
+            pool[st].append((ap.get("name"),name,st,t,bool(proxy.get("alive"))))
+    for v in pool.values(): random.shuffle(v)
+    picked,used,prov_count=[],set(),{}; udp_provs=set()
+    target,quota_map=scaled_quota(len(airports or []))
+    def take(cands,quota,strict_udp=True):
+        got=0
+        while got<quota:
+            rest=[c for c in cands if c[1] not in used and not (strict_udp and c[2]=="udp" and c[0] in udp_provs)]
+            if not rest: break
+            rest.sort(key=lambda c:(prov_count.get(c[0],0),not c[4]))
+            c=rest[0]; picked.append(c[:4]); used.add(c[1])
+            prov_count[c[0]]=prov_count.get(c[0],0)+1; got+=1
+            if c[2]=="udp": udp_provs.add(c[0])
+    for stratum,quota in STRATA_QUOTA: take(pool[stratum],quota_map[stratum])
+    if len(picked)<target: take(pool["tcp"]+pool["udp"]+pool["v6"],target-len(picked))
+    if len(picked)<target: take(pool["tcp"]+pool["udp"]+pool["v6"],target-len(picked),strict_udp=False)
+    return picked[:target]
+
+def test_node(name):
+    """在共享锁保护下切换隐藏探测组并测单节点，返回延迟 ms 或 None。"""
+    lf = None
+    try:
+        lf = open(LOCK_FILE, "w")
+        fcntl.flock(lf, fcntl.LOCK_EX)
+    except Exception:
+        lf = None
+    try:
+        try:
+            api("/proxies/" + q(PROBE_GROUP), "PUT", {"name": name}, 6)
+        except Exception:
+            return None
+        try:
+            url = "/proxies/%s/delay?url=%s&timeout=%d" % (
+                q(PROBE_GROUP), urllib.parse.quote(TEST_URL, safe=""), TEST_TIMEOUT_MS,
+            )
+            r = api(url, timeout=TEST_TIMEOUT_MS / 1000.0 + 4)
+            d = r.get("delay") if isinstance(r, dict) else None
+            if isinstance(d, int) and 0 < d < 65535:
+                return d
+        except Exception:
+            return None
+        return None
+    finally:
+        if lf is not None:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+                lf.close()
+            except Exception:
+                pass
+
+
+def do_probe():
+    """执行一轮质检，更新 state，返回结果 dict（含 passed）。"""
+    t0 = time.time()
+    ensure_day()
+    members = get_probe_members()
+    airports = discover_airports()
+    samples = build_sample_plan(airports, members)
+    total_plan = len(samples)
+    threshold = max(1, int(math.ceil(total_plan * PASS_RATIO))) if total_plan else 1
+    state["sample_size"] = total_plan
+    state["threshold"] = threshold
+    save_state("checking", "正在质检会话…")
+    if not samples:
+        now = time.time()
+        state["last_probe"] = {
+            "ts": int(now),
+            "time": time.strftime("%H:%M:%S", time.localtime(now)),
+            "success": 0,
+            "total": 0,
+            "ratio": 0,
+            "passed": False,
+            "valid": False,
+            "avg_delay": None,
+            "slow": False,
+            "elapsed": round(time.time() - t0, 1),
+            "nodes": [],
+        }
+        state["success"] = 0
+        state["ratio"] = 0
+        refresh_env()
+        save_state("watching", "未发现可抽样的机场节点")
+        log("probe SKIP: no airport providers/nodes")
+        return state["last_probe"]
+    meta_by_prov = {p["name"]: {x.get("name"): x for x in (p.get("proxies") or [])} for p in airports}
+    nodes = []
+    success = 0
+    for prov, name, stratum, ptype in samples:
+        # 首测即记：不再用备用节点替换掩盖机场内部分节点故障；随机误差交给 45 秒后换批复检排除
+        delay = test_node(name)
+        ok = delay is not None
+        if ok:
+            success += 1
+        _m = meta_by_prov.get(prov) or {}
+        _cp = _m.get(name) or {"name": name, "type": ptype}
+        chosen_stratum = node_stratum(_cp, prov)
+        chosen_ptype = norm_type(_cp) or ptype
+        nodes.append({
+            "provider": prov,
+            "name": name,
+            "ok": ok,
+            "delay": delay,
+            "stratum": chosen_stratum,
+            "type": chosen_ptype,
+            "attempts": 1,
+        })
+    total = len(nodes)
+    threshold = max(1, int(math.ceil(total * PASS_RATIO))) if total else 1
+    state["threshold"] = threshold
+    state["sample_size"] = total
+    delays = [n["delay"] for n in nodes if n.get("ok") and isinstance(n.get("delay"), int)]
+    avg_delay = round(sum(delays) / len(delays), 1) if delays else None
+    slow_count = sum(1 for d in delays if d >= SLOW_NODE_MS)
+    slow_ratio = round(slow_count / len(delays), 3) if delays else 0
+    base_passed = total > 0 and success >= threshold
+    slow = bool(base_passed and avg_delay is not None and avg_delay >= SLOW_AVG_MS
+                and slow_ratio >= SLOW_RATIO)
+    udp_s_nodes = [n for n in nodes if n.get("stratum") == "udp"]
+    udp_t_nodes = [n for n in nodes if n.get("stratum") == "tcp"]
+    udp_ok = sum(1 for n in udp_s_nodes if n.get("ok"))
+    udp_total = len(udp_s_nodes)
+    tcp_ok = sum(1 for n in udp_t_nodes if n.get("ok"))
+    tcp_total = len(udp_t_nodes)
+    tcp_good_min = max(1, int(math.ceil(tcp_total * 0.6))) if tcp_total else 1
+    # 典型运营商限 UDP 特征：UDP 层跨机场全挂，但 TCP 层多数正常
+    udp_dead_provs = set(n.get('provider') for n in udp_s_nodes if not n.get('ok') and n.get('provider'))
+    udp_suspect = bool(udp_total >= 2 and udp_ok == 0 and len(udp_dead_provs) >= 2 and tcp_ok >= tcp_good_min)
+    passed = base_passed and not slow and not udp_suspect
+    if udp_suspect:
+        state["udp_dead_streak"] = int(state.get("udp_dead_streak") or 0) + 1
+    else:
+        state["udp_dead_streak"] = 0
+    state["udp_total"] = udp_total
+    state["udp_ok"] = udp_ok
+    state["udp_suspect"] = udp_suspect
+    state["tcp_total"] = tcp_total
+    state["tcp_ok"] = tcp_ok
+    state["sample_strata"] = {k: sum(1 for n in nodes if n.get("stratum") == k) for k in ("udp", "v6", "tcp")}
+    state["sample_target"], state["sample_quota"] = scaled_quota(len(airports or []))
+    state["udp_providers"] = sorted(set(n.get("provider") for n in udp_s_nodes if n.get("provider")))
+    state["probe_interval"] = CHECK_INTERVAL
+    elapsed = round(time.time() - t0, 1)
+    now = time.time()
+    state["last_probe"] = {
+        "ts": int(now),
+        "time": time.strftime("%H:%M:%S", time.localtime(now)),
+        "success": success,
+        "total": total,
+        "ratio": round(success / total, 3) if total else 0,
+        "passed": passed,
+        "valid": True,
+        "threshold": threshold,
+        "avg_delay": avg_delay,
+        "slow_count": slow_count,
+        "slow_ratio": slow_ratio,
+        "slow": slow,
+        "udp_suspect": udp_suspect,
+        "elapsed": elapsed,
+        "nodes": nodes,
+    }
+    state["success"] = success
+    state["ratio"] = round(success / total, 3) if total else 0
+    state["trend"].append({"ts": int(now), "success": success, "total": total,
+                           "passed": passed, "avg_delay": avg_delay})
+    state["trend"] = state["trend"][-48:]
+    today = state["today"]
+    today["probes"] = int(today.get("probes", 0)) + 1
+    refresh_env()
+    if passed:
+        state["consecutive_fails"] = 0
+        state["give_up_until"] = 0
+        state["domestic"] = domestic_probe()
+        save_state("ok", "会话正常")
+        log("probe PASS %d/%d avg=%sms udp=%d/%d tcp=%d/%d %s (%ss)" % (
+            success, total, avg_delay, udp_ok, udp_total, tcp_ok, tcp_total, state["wan"].get("ip"), elapsed))
+    else:
+        state["consecutive_fails"] = int(state.get("consecutive_fails", 0)) + 1
+        today["bad_rounds"] = int(today.get("bad_rounds", 0)) + 1
+        state["domestic"] = domestic_probe()
+        st_txt = "UDP 抽样全挂待复检" if udp_suspect else ("检测到延迟异常，等待复检" if slow else "检测到异常，等待复检")
+        save_state("watching", st_txt)
+        log("probe FAIL %d/%d avg=%sms slow=%s udp_suspect=%s udp=%d/%d tcp=%d/%d fails=%d (%ss)" % (
+            success, total, avg_delay, slow, udp_suspect, udp_ok, udp_total, tcp_ok, tcp_total,
+            state["consecutive_fails"], elapsed))
+    return state["last_probe"]
+
+
+def read_providers_snapshot(max_age=360):
+    try:
+        with open(PROVIDERS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if time.time() - float(d.get("updated") or 0) <= max_age:
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def spotcheck_low_providers():
+    # 当 >=3 家机场上报存活率低于阈值时，对每家随机实测若干节点（不换备用节点），返回实测结果
+    snap = read_providers_snapshot()
+    items = (snap or {}).get("providers") or []
+    min_low = multi_low_min(len(items))
+    low_reported = [x["name"] for x in items
+                    if isinstance(x.get("ratio"), (int, float)) and x["ratio"] < PROVIDERS_SPOTCHECK_RATIO]
+    if len(low_reported) < min_low:
+        return {"triggered": False, "min_low_required": min_low, "low_reported": low_reported,
+                "low_spot": [], "bad_providers_count": 0, "low_confirmed": False, "detail": []}
+    members = set(get_probe_members() or [])
+    airports = discover_airports() or []
+    ap_map = {p.get("name"): p for p in airports}
+    rep_map = {x["name"]: float(x.get("ratio") or 0) for x in items}
+    detail = []
+    low_spot = []
+    for pname in low_reported:
+        if not running:
+            break
+        p = ap_map.get(pname) or {}
+        meta = {x.get("name"): x for x in (p.get("proxies") or []) if isinstance(x, dict)}
+        cands = []
+        for n in (p.get("nodes") or []):
+            if n not in members:
+                continue
+            t = norm_type(meta.get(n) or {})
+            if t and t not in NON_NODE_TYPES:
+                cands.append(n)
+        random.shuffle(cands)
+        picks = cands[:PROVIDERS_SPOTCHECK_NODES]
+        if not picks:
+            continue
+        ok_n = 0
+        tested = []
+        for j, n in enumerate(picks):
+            save_state("checking", "多机场低存活实测复核：%s (%d/%d)" % (pname, j + 1, len(picks)))
+            d = test_node(n)
+            good = d is not None
+            if good:
+                ok_n += 1
+            tested.append({"name": n, "ok": good, "delay": d})
+        spot_ratio = round(ok_n / len(picks), 3)
+        detail.append({
+            "provider": pname,
+            "ok": ok_n,
+            "total": len(picks),
+            "ratio": spot_ratio,
+            "reported_ratio": round(rep_map.get(pname, 0), 3),
+            "nodes": tested,
+        })
+        if spot_ratio < 0.5:
+            low_spot.append(pname)
+    res = {
+        "ts": int(time.time()),
+        "triggered": True,
+        "low_reported": low_reported,
+        "low_spot": low_spot,
+        "min_low_required": min_low,
+        "bad_providers_count": len(low_spot),
+        "low_confirmed": len(low_spot) >= min_low,
+        "detail": detail,
+    }
+    state["last_spotcheck"] = res
+    log("spotcheck low_reported=%d low_spot=%d (%s)" % (len(low_reported), len(low_spot), ",".join(low_spot)))
+    return res
+
+
+def attempt_auto_redial(reason_label):
+    # 统一的重拨前置保护：手动暂停 / 每日上限 / 单次故障上限 / 冷却 / 国内直连检查
+    # 返回 (next_probe_ts, just_redialed)；next_probe_ts=0 表示重拨成功应立即复检
+    now = time.time()
+    if int(state.get("pause_until") or 0) > now:
+        if not state.get("pause_bad_logged"):
+            state["pause_bad_logged"] = True
+            add_history("warn", "已暂停自动重拨（至 %s），检测到异常但跳过重拨"
+                         % time.strftime("%H:%M", time.localtime(int(state["pause_until"]))))
+        next_probe = now + CHECK_INTERVAL
+        state["next_probe"] = int(next_probe)
+        save_state("watching", "已暂停自动重拨 · 检测到异常")
+        return next_probe, False
+
+    if daily_cap_reached():
+        if not state["today"].get("cap_notified"):
+            state["today"]["cap_notified"] = True
+            add_history("warn", "今日重拨已达上限 %d/%d 次，保留当前会话，继续监测"
+                         % (state["today"].get("redials", 0), MAX_PER_DAY))
+            pause_redial("今日重拨已达上限（%d/%d 次），继续监测但不重拨" % (state["today"].get("redials", 0), MAX_PER_DAY))
+        next_probe = now + 600
+        state["next_probe"] = int(next_probe)
+        save_state("blocked", "今日重拨已达上限")
+        return next_probe, False
+
+    if int(state["incident"].get("redials", 0)) >= MAX_PER_INCIDENT:
+        state["give_up_until"] = int(now + GIVEUP_COOLDOWN)
+        state["incident"]["redials"] = 0
+        if state.get("last_redial"):
+            state["last_redial"]["result"] = "fail"
+        next_probe = now + 300
+        state["next_probe"] = int(next_probe)
+        save_state("cooldown", "本次故障重拨已达上限，冷却 30 分钟")
+        pause_redial("本次故障已连续重拨 %d 次仍不合格，暂停 %d 分钟后再试"
+                     % (MAX_PER_INCIDENT, GIVEUP_COOLDOWN // 60))
+        return next_probe, False
+
+    if int(state.get("give_up_until") or 0) > now:
+        next_probe = now + 300
+        state["next_probe"] = int(next_probe)
+        save_state("cooldown", "冷却中，仍有异常")
+        return next_probe, False
+
+    dom = state.get("domestic") or domestic_probe()
+    state["domestic"] = dom
+    if not dom.get("ok"):
+        add_history("warn", "国内直连也不通，疑似整体断网，本次不重拨（交给兜底断网看门狗（如已配置 watchcat））")
+        log("skip redial: domestic probe failed (%s)" % reason_label)
+        next_probe = now + CHECK_INTERVAL
+        state["next_probe"] = int(next_probe)
+        save_state("offline", "整体网络异常，暂不重拨")
+        return next_probe, False
+
+    state["consecutive_fails"] = 0
+    ok = perform_redial("confirmed bad session: " + str(reason_label))
+    if not ok:
+        next_probe = time.time() + 60
+        state["next_probe"] = int(next_probe)
+        save_state("wan_down", "重拨后 WAN 未就绪，稍后重试")
+        return next_probe, False
+    return 0, True
+
+
+# ===== 重拨流程 =====
+def wait_wan_up(target_ip=None, timeout=90):
+    """等待 WAN 拿到 IPv4; 返回 (ok, ip)。"""
+    end = time.time() + timeout
+    while running and time.time() < end:
+        w = wan_status()
+        if w["up"] and w["ip"]:
+            # 重拨后 uptime 会归零；兼容新旧 IP 相同的情况
+            if target_ip is None or w["ip"] != target_ip or int(w.get("uptime") or 0) < 30:
+                return True, w["ip"]
+        sleep_interruptible(2)
+    w = wan_status()
+    return bool(w["up"] and w["ip"]), w["ip"]
+
+
+def wait_warmup(seconds):
+    """静置等待，期间更新页面倒计时。"""
+    target = time.time() + seconds
+    state["next_probe"] = int(target)
+    save_state("warmup", "新会话稳定中…")
+    while running and time.time() < target:
+        left = int(target - time.time())
+        state["next_probe"] = int(target)
+        save_state("warmup", "新会话稳定中，%d 秒后复检" % max(0, left))
+        sleep_interruptible(min(5, max(1, left)))
+    state["next_probe"] = 0
+
+
+def _bad_probe_desc(res):
+    if not isinstance(res, dict):
+        return "--"
+    if res.get("slow"):
+        return "平均延迟 %sms（%s/%s 成功，%s 个 ≥%sms）" % (
+            res.get("avg_delay"), res.get("success"), res.get("total"),
+            res.get("slow_count"), SLOW_NODE_MS)
+    return "%s/%s 成功（阈值 ≥%s）" % (
+        res.get("success"), res.get("total"), state.get("threshold") or 5)
+
+
+def read_command():
+    if not os.path.isfile(CMD_FILE):
+        return None
+    cmd = None
+    try:
+        with open(CMD_FILE, encoding="utf-8") as f:
+            cmd = json.load(f)
+    except Exception:
+        cmd = None
+    try:
+        os.unlink(CMD_FILE)
+    except OSError:
+        pass
+    return cmd if isinstance(cmd, dict) else None
+
+
+def perform_redial(reason, manual=False):
+    """执行一次重拨并等待新会话稳定; 返回是否动作成功。"""
+    old = wan_status()
+    old_ip = old.get("ip") or "未知"
+    today = state["today"]
+    incident = state["incident"]
+    attempt = int(incident.get("redials", 0)) + 1
+
+    incident["redials"] = attempt
+    today["redials"] = int(today.get("redials", 0)) + 1
+    state["last_redial"] = {
+        "ts": int(time.time()),
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "old_ip": old_ip,
+        "new_ip": "",
+        "attempt": attempt,
+        "before_success": state.get("success"),
+        "before_total": state.get("sample_size"),
+        "result": "pending",
+    }
+    lp = state.get("last_probe") or {}
+    probe_txt = "%s/%s 成功（阈值 ≥%s）" % (
+        state.get("success"), state.get("sample_size"), (state.get("threshold") or 5))
+    if lp.get("avg_delay") is not None:
+        probe_txt += "，平均延迟 %sms" % lp.get("avg_delay")
+    if lp.get("slow"):
+        probe_txt += "，判定为高延迟慢会话"
+    if state.get("trigger_reason"):
+        probe_txt = str(state["trigger_reason"]) + "；" + probe_txt
+    if manual:
+        add_history(
+            "redial",
+            "手动触发重拨：今日第 %d 次（本次故障第 %d/%d 次），旧 IP %s"
+            % (today["redials"], attempt, MAX_PER_INCIDENT, old_ip),
+        )
+        notify(
+            "手动触发：正在重拨蜂窝会话",
+            "### 手动触发重拨\n"
+            "- 时间：%s\n"
+            "- 最近质检：%s\n"
+            "- 旧会话 IP：%s\n"
+            "- 重拨：今日第 %d/%d 次 · 本次故障第 %d/%d 次\n"
+            % (time.strftime("%Y-%m-%d %H:%M:%S"), probe_txt, old_ip,
+               today["redials"], MAX_PER_DAY, attempt, MAX_PER_INCIDENT),
+        )
+    else:
+        add_history(
+            "redial",
+            "触发自动重拨（%s），开始今日第 %d 次重拨（本次故障第 %d/%d 次），旧 IP %s"
+            % (probe_txt, today["redials"], attempt, MAX_PER_INCIDENT, old_ip),
+        )
+        notify(
+            "蜂窝会话质量差，正在自动重拨",
+            "### 蜂窝会话质量差，正在自动重拨\n"
+            "- 时间：%s\n"
+            "- 质检结果：%s\n"
+            "- 旧会话 IP：%s\n"
+            "- 重拨：今日第 %d/%d 次 · 本次故障第 %d/%d 次\n"
+            % (time.strftime("%Y-%m-%d %H:%M:%S"), probe_txt, old_ip,
+               today["redials"], MAX_PER_DAY, attempt, MAX_PER_INCIDENT),
+        )
+    save_state("redialing", "正在重拨 WAN（第 %d 次）…" % attempt)
+    log("REDIAL start attempt=%d inc=%d day=%d old_ip=%s reason=%s manual=%s"
+        % (attempt, attempt, today["redials"], old_ip, reason, manual))
+
+    run_cmd(["ubus", "call", "network.interface.%s" % WAN_IFACE, "down"], timeout=15)
+    sleep_interruptible(2)
+    run_cmd(["ubus", "call", "network.interface.%s" % WAN_IFACE, "up"], timeout=60)
+    ok, new_ip = wait_wan_up(target_ip=old_ip, timeout=90)
+    if not ok:
+        # 再等一会儿，不因一次超时放弃
+        ok, new_ip = wait_wan_up(timeout=60)
+    if not ok:
+        add_history("warn", "重拨后 150 秒内 WAN 未就绪，继续等待下一次探测")
+        state["last_redial"]["result"] = "no_wan"
+        save_state("wan_down", "WAN 尚未就绪")
+        log("REDIAL no WAN after 150s")
+        return False
+
+    state["last_redial"]["new_ip"] = new_ip
+    state["last_redial"]["result"] = "testing"
+    add_history("info", "重拨完成，新会话 IP %s，等待 %d 秒稳定后复检" % (new_ip, WARMUP_SECONDS))
+    log("REDIAL new_ip=%s waiting warmup" % new_ip)
+    state["consecutive_fails"] = 0
+    wait_warmup(WARMUP_SECONDS)
+    refresh_env()
+    save_state("warmup", "稳定完成，即将复检")
+    return True
+
+
+def daily_cap_reached():
+    return int(state["today"].get("redials", 0)) >= MAX_PER_DAY
+
+
+def finish_redial_success():
+    lr = state.get("last_redial") or {}
+    attempts = int(state["incident"].get("redials", 0)) or int(lr.get("attempt") or 1)
+    lr["result"] = "ok"
+    state["last_redial"] = lr
+    state["incident"]["redials"] = 0
+    lp = state.get("last_probe") or {}
+    avg_txt = "，平均延迟 %sms" % lp.get("avg_delay") if lp.get("avg_delay") is not None else ""
+    add_history(
+        "redial_ok",
+        "重拨成功：新会话 IP %s，质检 %s/%s 通过%s，出口恢复正常"
+        % (state["wan"].get("ip") or "?", state.get("success"), state.get("sample_size"), avg_txt),
+    )
+    log("REDIAL SUCCESS ip=%s probe=%s/%s avg=%sms"
+        % (state["wan"].get("ip"), state.get("success"), state.get("sample_size"), lp.get("avg_delay")))
+    notify(
+        "蜂窝会话已自动恢复",
+        "### 蜂窝会话已自动恢复\n"
+        "- 时间：%s\n"
+        "- 新会话 IP：%s\n"
+        "- 质检结果：%s/%s 成功（阈值 ≥%s）%s\n"
+        "- 本次故障共重拨：%d 次\n"
+        % (time.strftime("%Y-%m-%d %H:%M:%S"), state["wan"].get("ip") or "?",
+           state.get("success"), state.get("sample_size"), (state.get("threshold") or 5),
+           avg_txt, attempts),
+    )
+
+
+def pause_redial(reason):
+    title = "蜂窝会话自动重拨已暂停"
+    add_history("warn", "暂停自动重拨：%s" % reason)
+    log("REDIAL PAUSED: %s" % reason)
+    notify(
+        title,
+        "### 蜂窝会话自动重拨已暂停\n"
+        "- 时间：%s\n"
+        "- 原因：%s\n"
+        "- 当前会话 IP：%s\n"
+        "- 今日已重拨：%s/%s 次\n"
+        % (time.strftime("%Y-%m-%d %H:%M:%S"), reason,
+           (state.get("wan") or {}).get("ip") or "未知",
+           state["today"].get("redials", 0), MAX_PER_DAY),
+    )
+
+
+# ===== 单轮测试（不重拨） =====
+def run_once():
+    global BASE, SECRET
+    BASE, SECRET = load_api()
+    ready = False
+    for _ in range(5):
+        try:
+            api("/version", timeout=3)
+            ready = True
+            break
+        except Exception:
+            time.sleep(1)
+    load_state()
+    if not ready:
+        print(json.dumps({"error": "clash api not ready"}, ensure_ascii=False))
+        return 1
+    ensure_day()
+    res = do_probe()
+    print(json.dumps({"probe": res, "status": state.get("status")}, ensure_ascii=False, indent=2))
+    return 0 if res else 1
+
+
+# ===== 守护主循环 =====
+def main():
+    global BASE, SECRET, running
+    signal.signal(signal.SIGTERM, lambda *_: setattr(sys.modules[__name__], "running", False))
+    signal.signal(signal.SIGINT, lambda *_: setattr(sys.modules[__name__], "running", False))
+
+    BASE, SECRET = load_api()
+    apply_settings(force=True)
+    load_state()
+    ensure_day()
+
+    # 等 Clash API 就绪
+    while running:
+        try:
+            api("/version", timeout=3)
+            break
+        except Exception:
+            save_state("starting", "等待 OpenClash API 就绪…")
+            sleep_interruptible(4)
+    if not running:
+        return
+
+    threading.Thread(target=egress_loop, name="egress-prober", daemon=True).start()
+    threading.Thread(target=providers_loop, name="providers-monitor", daemon=True).start()
+    threading.Thread(target=provider_wash_loop, name="provider-wash", daemon=True).start()
+    threading.Thread(target=services_loop, name="services-monitor", daemon=True).start()
+    add_history("info", "会话质量守护已启动")
+    log("start: target_samples=%d max_samples=%d pass_ratio=%.3f interval=%d confirm=%d warmup=%d"
+        % (TARGET_SAMPLES, MAX_SAMPLES, PASS_RATIO, CHECK_INTERVAL, CONFIRM_DELAY, WARMUP_SECONDS))
+
+    # 等 WAN 就绪，并确保会话已稳定 >= WARMUP_SECONDS
+    while running:
+        refresh_env()
+        w = state["wan"]
+        left = WARMUP_SECONDS - int(w.get("uptime") or 0)
+        if w.get("up") and w.get("ip") and left <= 0:
+            break
+        state["next_probe"] = int(time.time() + max(0, left)) if w.get("ip") else 0
+        if not w.get("ip"):
+            save_state("warmup", "等待 WAN 获取 IP…")
+        else:
+            save_state("warmup", "会话稳定中，%d 秒后开始质检" % max(0, left))
+        sleep_interruptible(5 if left > 0 else 3)
+    if not running:
+        return
+
+    next_probe = 0
+    state["next_probe"] = 0
+    just_redialed = False
+    pending_manual_redial = False
+    consecutive_bad_since_ok = int(state.get("consecutive_fails", 0))
+    save_state("starting", "准备开始质检")
+
+    while running:
+        try:
+            ensure_day()
+            apply_settings()
+            now = time.time()
+            # 暂停自动重拨到期
+            if state.get("pause_until") and now >= int(state["pause_until"]):
+                state["pause_until"] = 0
+                state["pause_bad_logged"] = False
+                add_history("info", "暂停自动重拨已结束，恢复自动重拨")
+                save_state(state.get("status") or "ok", "自动重拨已恢复")
+                log("auto redial resumed (pause expired)")
+
+            cmd = read_command()
+            if cmd:
+                action = str(cmd.get("action") or "")
+                if action == "pause":
+                    secs = int(cmd.get("seconds") or 3600)
+                    secs = max(60, min(secs, 12 * 3600))
+                    until = int(time.time() + secs)
+                    state["pause_until"] = until
+                    state["pause_bad_logged"] = False
+                    add_history("info", "已暂停自动重拨 %d 分钟（至 %s）" % (secs // 60, time.strftime("%H:%M", time.localtime(until))))
+                    save_state(state.get("status") or "ok", "已暂停自动重拨")
+                    log("CMD pause %ds until %s" % (secs, time.strftime("%F %T", time.localtime(until))))
+                elif action == "resume":
+                    state["pause_until"] = 0
+                    state["pause_bad_logged"] = False
+                    add_history("info", "已恢复自动重拨")
+                    save_state(state.get("status") or "ok", "自动重拨已恢复")
+                    log("CMD resume")
+                elif action == "probe":
+                    next_probe = 0
+                    log("CMD immediate probe")
+                elif action == "redial":
+                    pending_manual_redial = True
+                    log("CMD manual redial queued")
+
+            if pending_manual_redial:
+                pending_manual_redial = False
+                state["consecutive_fails"] = 0
+                state["udp_dead_streak"] = 0
+                state["spot_bad_streak"] = 0
+                state["trigger_reason"] = ""
+                state["give_up_until"] = 0
+                state["pause_bad_logged"] = False
+                if int(state["incident"].get("redials", 0)) >= MAX_PER_INCIDENT:
+                    state["incident"]["redials"] = 0
+                ok = perform_redial("manual redial", manual=True)
+                if not ok:
+                    just_redialed = False
+                    next_probe = time.time() + 60
+                    state["next_probe"] = int(next_probe)
+                    save_state("wan_down", "重拨后 WAN 未就绪，稍后重试")
+                else:
+                    just_redialed = True
+                    next_probe = 0
+                continue
+
+            give_up_until = int(state.get("give_up_until") or 0)
+            if give_up_until and now >= give_up_until:
+                state["give_up_until"] = 0
+                state["incident"]["redials"] = 0
+                add_history("info", "冷却结束，恢复自动重拨额度")
+                save_state("starting", "准备质检")
+
+            if now < next_probe:
+                sleep_interruptible(min(1, next_probe - now))
+                continue
+
+            res = do_probe()
+            now = time.time()
+            if res.get("valid") is False:
+                next_probe = now + CHECK_INTERVAL
+                state["next_probe"] = int(next_probe)
+                save_state("watching", "未发现可抽样的机场节点")
+                continue
+
+            # 1) 分层抽样未过线（含 UDP 跨机场全挂且 TCP 正常）：一律 45 秒后换一批随机样本复检，绝不跳过确认
+            if not res.get("passed"):
+                consecutive_bad_since_ok += 1
+                if consecutive_bad_since_ok < 2:
+                    why = ("UDP 跨机场全挂(%d/%d)且 TCP 正常" % (state.get("udp_ok") or 0, state.get("udp_total") or 0)) if res.get("udp_suspect") else _bad_probe_desc(res)
+                    add_history("bad", "首轮质检不合格：%s，%d 秒后复检确认" % (why, CONFIRM_DELAY))
+                    next_probe = now + CONFIRM_DELAY
+                    state["next_probe"] = int(next_probe)
+                    save_state("watching", "质检不合格，%d 秒后复检" % CONFIRM_DELAY)
+                    continue
+
+                if res.get("udp_suspect"):
+                    state["trigger_reason"] = "≥2 家机场 UDP 连续两轮全挂（0/%d）且 TCP 多数正常，疑似运营商限 UDP" % (state.get("udp_ok") or 0, state.get("udp_total") or 0)
+                else:
+                    state["trigger_reason"] = "整体分层质检连续两轮不合格（%s）" % _bad_probe_desc(res)
+                add_history("bad", "复检仍不合格：%s" % state["trigger_reason"])
+                state["consecutive_fails"] = 0
+                state["udp_dead_streak"] = 0
+                state["spot_bad_streak"] = 0
+                save_state("watching", "确认会话质量差")
+                next_probe, just_redialed = attempt_auto_redial(state["trigger_reason"])
+                consecutive_bad_since_ok = 0
+                continue
+
+            # 2) 整体抽样达标，再检查是否有多家机场实测存活持续偏低（避免几家正常样本稀释少数半死机场）
+            cu_now = core_uptime_seconds()
+            if cu_now is not None and cu_now < WASH_CORE_SETTLE:
+                # 内核重启初期正在重建连接与集中测速，不据此时 spotcheck 触发 WAN 重拨
+                spot = {"triggered": False, "low_confirmed": False, "bad_providers_count": 0}
+                state["spot_bad_streak"] = 0
+            else:
+                spot = spotcheck_low_providers()
+            now = time.time()
+            spot_bad = bool(spot.get("low_confirmed"))
+            if spot_bad:
+                state["spot_bad_streak"] = int(state.get("spot_bad_streak") or 0) + 1
+            else:
+                state["spot_bad_streak"] = 0
+
+            if state["spot_bad_streak"] < PROVIDERS_SPOTCHECK_CONFIRM:
+                if just_redialed:
+                    finish_redial_success()
+                    just_redialed = False
+                elif consecutive_bad_since_ok > 0:
+                    add_history("ok", "会话质量恢复正常：%s/%s 成功（阈值 ≥%s）" % (res.get("success"), res.get("total"), (state.get("threshold") or 5)))
+                consecutive_bad_since_ok = 0
+                state["give_up_until"] = 0
+                if spot.get("triggered") and spot.get("bad_providers_count", 0) > 0:
+                    desc = "、".join("%s 实测%d/%d" % (d["provider"], d["ok"], d["total"]) for d in (spot.get("detail") or []) if d["ratio"] < 0.5)
+                    add_history("info", "多机场低存活单轮复核观察（未连续确认）：%s" % desc)
+                next_probe = now + CHECK_INTERVAL
+                state["next_probe"] = int(next_probe)
+                save_state("ok", "会话正常")
+                continue
+
+            lows = set(spot.get("low_spot") or [])
+            detail_txt = "、".join("%s 实测 %d/%d（上报 %d%%）" % (d["provider"], d["ok"], d["total"], round(d["reported_ratio"] * 100))
+                                    for d in (spot.get("detail") or []) if d["provider"] in lows)
+            state["trigger_reason"] = "多家机场实测存活持续偏低（%s）" % detail_txt
+            add_history("bad", "多机场低存活两轮独立随机抽样确认：" + detail_txt)
+            state["spot_bad_streak"] = 0
+            save_state("watching", "多机场实测低存活确认")
+            next_probe, just_redialed = attempt_auto_redial(state["trigger_reason"])
+            consecutive_bad_since_ok = 0
+        except Exception as ex:
+            log("main loop exception: %r" % (ex,))
+            try:
+                save_state("watching", "本轮质检异常，30 秒后重试")
+            except Exception:
+                pass
+            sleep_interruptible(30)
+
+    save_state()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("once", "test"):
+        sys.exit(run_once())
+    main()

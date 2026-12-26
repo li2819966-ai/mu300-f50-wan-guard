@@ -1,0 +1,20 @@
+{
+  "wan_iface": "wan",
+  "check_interval": 300,
+  "confirm_delay": 45,
+  "warmup_seconds": 90,
+  "max_per_incident": 3,
+  "max_per_day": 6,
+  "pass_ratio": 0.625,
+  "probe_group": "_节点探测",
+  "egress_group": "_出口探测",
+  "select_group": "手动选择",
+  "auto_group": "自动选择",
+  "test_url": "https://www.gstatic.com/generate_204",
+  "domestic_url": "https://www.baidu.com",
+  "ping_target": "223.5.5.5",
+  "egress_probe_port": 17891,
+  "egress_direct_port": 17892,
+  "providers_check_interval": 60,
+  "services_check_interval": 1800
+}

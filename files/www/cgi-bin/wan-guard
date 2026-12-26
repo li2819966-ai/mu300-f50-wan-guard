@@ -1,0 +1,604 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""蜂窝会话质量守护 页面操作入口（uhttpd CGI，要求 LuCI 登录会话）。
+
+仅接受 POST + Content-Type: application/json（同源页面调用）：
+  {"action":"probe"}            立即质检
+  {"action":"pause","seconds":3600} 暂停自动重拨
+  {"action":"resume"}           恢复自动重拨
+  {"action":"redial"}           手动重拨 WAN
+  {"action":"set_notify","kind":"provider_alert","enabled":false} 关闭机场存活告警
+  {"action":"set_notify","kind":"service_alert","enabled":false} 关闭服务巡检告警
+命令通过 /tmp/wan-guard-cmd.json 交给 wan-guard 主循环执行。
+"""
+import json
+import os
+import sys
+import time
+import threading
+import urllib.request
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
+
+if "/usr/libexec" not in sys.path:
+    sys.path.insert(0, "/usr/libexec")
+import wg_push
+
+CMD_FILE = "/tmp/wan-guard-cmd.json"
+STATE_FILE = "/tmp/wan-guard.json"
+NOTIFY_FILE = "/etc/wan-guard-notify.json"
+NOTIFY_HISTORY_FILE = "/tmp/wan-guard-notify-history.json"
+NOTIFY_KINDS = ("provider_alert", "provider_usage", "service_alert", "redial")
+NOTIFY_LABELS = {
+    "provider_alert": "机场节点存活异常通知",
+    "provider_usage": "机场流量/到期提醒",
+    "service_alert": "服务巡检异常/恢复通知",
+    "redial": "重拨/会话通知",
+}
+ACTION_HEADER = "X-Wan-Guard-Action"
+
+# 网络连通性：每站连续轻测 10 次（第 1 次为首次建连，后续反映连接复用稳态与抖动）
+LIGHT_PROXY = "http://127.0.0.1:7893"
+
+
+def require_luci_session():
+    """校验 LuCI 会话 Cookie 具备 OpenClash UCI 读取权限。"""
+    import re
+    cookie = os.environ.get("HTTP_COOKIE") or ""
+    token = ""
+    for part in cookie.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k in ("sysauth_https", "sysauth_http", "sysauth") and re.fullmatch(r"[0-9a-fA-F]{32}", v):
+            token = v
+            break
+    if not token:
+        return False
+    try:
+        payload = json.dumps({
+            "ubus_rpc_session": token,
+            "scope": "uci",
+            "object": "openclash",
+            "function": "read",
+        })
+        p = subprocess.run(["ubus", "-S", "call", "session", "access", payload],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        if p.returncode != 0:
+            return False
+        d = json.loads(p.stdout.decode("utf-8", "replace") or "{}")
+        return d.get("access") is True
+    except Exception:
+        return False
+
+
+def light_proxy():
+    """优先取守护状态里的 mixed_proxy，其次解析生效 YAML 的 mixed-port。"""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            mp = json.load(f).get("mixed_proxy")
+        if isinstance(mp, str) and mp.startswith("http://"):
+            return mp
+    except Exception:
+        pass
+    try:
+        cfg = subprocess.check_output(["uci", "-q", "get", "openclash.config.config_path"],
+                                      timeout=5).decode("utf-8", "replace").strip()
+        with open(cfg, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("mixed-port:"):
+                    v = s.split(":", 1)[1].strip().strip("'\"")
+                    if v.isdigit():
+                        return "http://127.0.0.1:%d" % int(v)
+    except Exception:
+        pass
+    return LIGHT_PROXY
+LIGHT_SERVICES = [
+    ("AI", "AI", "https://chatgpt.com/cdn-cgi/trace"),
+    ("Netflix", "Netflix", "https://www.netflix.com/favicon.ico"),
+    ("TikTok", "TikTok", "https://www.tiktok.com/favicon.ico"),
+    ("Google", "Google", "https://www.google.com/generate_204"),
+    ("YouTube", "YouTube", "https://www.youtube.com/generate_204"),
+    ("GitHub", "GitHub", "https://github.com/favicon.ico"),
+    ("Steam", "Steam", "https://store.steampowered.com/favicon.ico"),
+    ("Telegram", "Telegram", "https://web.telegram.org/favicon.ico"),
+    ("PikPak", "PikPak", "https://mypikpak.com/favicon.ico"),
+    ("X", "X", "https://x.com/"),
+]
+
+
+def _light_once(url, timeout):
+    try:
+        p = subprocess.run(
+            ["curl", "-sS", "-4", "--noproxy", "", "-o", "/dev/null",
+             "-x", LIGHT_PROXY, "-m", str(timeout), "--connect-timeout", "2",
+             "-w", "%{http_code} %{time_starttransfer}", url],
+            capture_output=True, text=True, timeout=timeout + 2)
+        parts = (p.stdout or "").strip().split()
+        if len(parts) >= 2:
+            code = parts[0]
+            ms = int(round(float(parts[1]) * 1000))
+            ok = code != "000" and ms is not None
+            return {"ms": ms, "ok": ok, "code": code}
+    except Exception:
+        pass
+    return {"ms": None, "ok": False, "code": "000"}
+
+
+def _light_service(item):
+    """单进程 curl 连续 10 次：第 1 次为首次建连，后续复用 CONNECT 隧道测量稳态。"""
+    url = item["url"]
+    args = ["curl", "-sS", "-4", "--noproxy", "", "-x", LIGHT_PROXY,
+            "-m", "12", "--connect-timeout", "4",
+            "-w", "%{http_code} %{time_starttransfer}\n"]
+    for _ in range(10):
+        args += ["-o", "/dev/null", url]
+    out = []
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        for line in [x.strip() for x in (p.stdout or "").splitlines() if x.strip()][:10]:
+            parts = line.split()
+            if len(parts) >= 2:
+                code = parts[0]
+                try:
+                    ms = int(round(float(parts[1]) * 1000))
+                except ValueError:
+                    ms = None
+                ok = code != "000" and ms is not None
+                out.append({"ms": ms, "ok": ok, "code": code})
+            else:
+                out.append({"ms": None, "ok": False, "code": "000"})
+    except Exception:
+        pass
+    while len(out) < 10:
+        out.append({"ms": None, "ok": False, "code": "000"})
+    if out:
+        out[0]["first"] = True
+    return {
+        "name": item["name"], "group": item.get("group", ""), "url": item["url"],
+        "custom": bool(item.get("custom")), "samples": out,
+    }
+
+
+def _host_of(url):
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _clash_api():
+    """从 OpenClash 运行配置读取 external-controller 端口与 secret。"""
+    port, secret = 9090, ""
+    try:
+        cfg = subprocess.check_output(
+            ["uci", "-q", "get", "openclash.config.config_path"],
+            timeout=4).decode().strip()
+        if cfg:
+            p = cfg if cfg.startswith("/") else "/etc/openclash/config/" + cfg
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    s = line.strip()
+                    if s.startswith("secret:"):
+                        secret = s.split(":", 1)[1].strip().strip("\"'")
+                    elif s.startswith("external-controller:"):
+                        v = s.split(":", 1)[1].strip()
+                        if ":" in v:
+                            try:
+                                port = int(v.rsplit(":", 1)[1])
+                            except ValueError:
+                                pass
+    except Exception:
+        pass
+    headers = {"Authorization": "Bearer " + secret} if secret else {}
+    return "http://127.0.0.1:%d" % port, headers
+
+
+def _observe_routing(base, headers, stop, out):
+    """轮询 /connections，记录 host -> 实际 chains / 命中的规则。
+
+    /connections 的 chains 顺序为「叶子节点 → 策略组」，rule/rulePayload
+    为 Mihomo 依配置规则实际匹配的结果，比按分组名查表更准确。
+    """
+    while not stop.is_set():
+        try:
+            req = urllib.request.Request(base + "/connections", headers=headers)
+            d = json.load(urllib.request.urlopen(req, timeout=3))
+            for c in (d.get("connections") or []):
+                h = ((c.get("metadata") or {}).get("host") or "").lower()
+                if not h or h in out:
+                    continue
+                ch = c.get("chains") or []
+                if ch:
+                    out[h] = {"chains": list(ch),
+                              "rule": c.get("rule") or "",
+                              "rulePayload": c.get("rulePayload") or ""}
+        except Exception:
+            pass
+        stop.wait(0.04)
+
+
+def _collect_routing(items):
+    """在 items 探测期间并发观察分流结果；返回 host -> routing。"""
+    base, headers = _clash_api()
+    stop, out = threading.Event(), {}
+    t = threading.Thread(target=_observe_routing,
+                         args=(base, headers, stop, out), daemon=True)
+    t.start()
+    try:
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            rows = list(pool.map(_light_service, items))
+        # 补测：个别站点连接结束太快没被轮询捕获时，再发一次请求并短观察
+        miss = [i for i in items if _host_of(i["url"]) not in out]
+        if miss and len(miss) <= 16:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(lambda i: _light_once(i["url"], 8), miss))
+            stop.wait(0.35)
+    finally:
+        stop.set()
+        t.join(timeout=1.2)
+    return rows, out
+
+
+def light_test(req):
+    global LIGHT_PROXY
+    LIGHT_PROXY = light_proxy()
+    hidden = set(str(x) for x in (req.get("hidden") or [])[:20])
+    only = set(str(x) for x in (req.get("only") or [])[:20])
+    items = [{"name": n, "group": g, "url": u} for n, g, u in LIGHT_SERVICES
+             if n not in hidden and (not only or n in only)]
+    customs = req.get("targets") or []
+    if isinstance(customs, list):
+        for c in customs[:40]:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()[:24]
+            url = str(c.get("url") or "").strip()[:200]
+            if not name or not url.startswith(("http://", "https://")):
+                continue
+            if name in hidden or (only and name not in only):
+                continue
+            items.append({"name": name, "group": "自定义", "url": url,
+                          "custom": True})
+    rows, routing = _collect_routing(items)
+    # 用 10 分钟服务巡检结果补充出口/链路信息（仅作为实测分流未捕获时的兜底）
+    exits = {}
+    try:
+        with open("/tmp/wan-guard-services.json", encoding="utf-8") as f:
+            for r in (json.load(f).get("services") or []):
+                exits[r.get("name")] = {"exit": r.get("exit") or "",
+                                        "chain": r.get("chain") or [],
+                                        "code": r.get("code"),
+                                        "checked": r.get("checked")}
+    except Exception:
+        pass
+    # 出口节点清单：节点 -> IP、所属分组（把「出口」页数据并入连通性）
+    egress_list, ip_map = [], {}
+    try:
+        with open("/tmp/wan-guard-egress.json", encoding="utf-8") as f:
+            eg = json.load(f)
+        egress_list = eg.get("exits") or []
+        for e in egress_list:
+            ip_map[e.get("node")] = e
+    except Exception:
+        pass
+    for r in rows:
+        seen = routing.get(_host_of(r["url"]))
+        if seen:
+            ch = seen["chains"]
+            leaf = ch[0]
+            if leaf in ("直连", "DIRECT", "REJECT", "REJECT-DROP"):
+                leaf = "直连 | 双栈" if "直连 | 双栈" in ip_map else leaf
+            r["exit"] = leaf
+            # /connections 为「叶子 → 分组」，页面链路用「分组 → 叶子」
+            r["chain"] = list(reversed(ch))
+            rr, rp = seen.get("rule") or "", seen.get("rulePayload") or ""
+            r["rule"] = (rr + (":" + rp if rp else "")) if rr else ""
+            # 自定义站点分组取实际命中的策略目标，不再硬套「漏网之鱼」
+            if r.get("custom"):
+                r["group"] = ch[-1] if ch else r.get("group", "")
+        else:
+            # 实测未捕获时才回退到 10 分钟巡检的按名称查表（仅默认站点有）
+            r.update(exits.get(r["name"], {}))
+        e = ip_map.get(r.get("exit") or "")
+        if e:
+            r["exit_ip"] = e.get("ipv4") or ""
+            r["exit_ip6"] = e.get("ipv6") or ""
+        # 首次建连单独计入 first_latency；中位/抖动只取后 9 次稳态样本
+        ss = [x for x in r["samples"] if not x.get("first")]
+        first = next((x for x in r["samples"] if x.get("first")), None)
+        r["first_latency"] = first["ms"] if first and first.get("ms") is not None else None
+        good = [x["ms"] for x in ss if x["ok"] and x["ms"] is not None]
+        if good:
+            g = sorted(good)
+            med = g[len(g) // 2]
+            r["median"] = med
+            r["jitter"] = int(round(sum(abs(v - med) for v in g) / len(g)))
+            r["status"] = "ok" if len(g) >= 5 else "warn"
+        else:
+            r["median"] = None
+            r["jitter"] = None
+            r["status"] = "fail"
+    meds = sorted(r["median"] for r in rows if r.get("median") is not None)
+    reachable = sum(1 for r in rows if r["status"] == "ok")
+    return respond(200, "OK", {
+        "ok": True, "action": "light_test", "updated": int(time.time()),
+        "updated_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "services": rows, "reachable": reachable, "total": len(rows),
+        "median": meds[len(meds) // 2] if meds else None,
+        "exits": egress_list,
+    })
+
+
+def respond(code, reason, obj):
+    body = json.dumps(obj, ensure_ascii=False)
+    sys.stdout.write("Status: %d %s\r\n" % (code, reason))
+    sys.stdout.write("Content-Type: application/json; charset=utf-8\r\n")
+    sys.stdout.write("Cache-Control: no-store\r\n")
+    sys.stdout.write("\r\n")
+    sys.stdout.write(body)
+    sys.stdout.write("\n")
+
+
+def get_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def get_notify_prefs():
+    prefs = {k: True for k in NOTIFY_KINDS}
+    try:
+        with open(NOTIFY_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            for k in NOTIFY_KINDS:
+                if k in d:
+                    prefs[k] = bool(d[k])
+    except Exception:
+        pass
+    return prefs
+
+
+def record_test(kind, title, status, detail="", channel=""):
+    wg_push.append_history({
+        "kind": kind, "title": title, "status": status,
+        "detail": detail, "channel": channel,
+    }, max_items=60)
+
+
+def send_test(channel=None):
+    ch = channel if channel in wg_push.VALID_CHANNELS else wg_push.load_channel()
+    title = "通知中心测试消息"
+    results = []
+    for target in wg_push.target_list(ch):
+        tlabel = wg_push.target_label(target)
+        content = ("- 时间：%s\n"
+                   "- 来源：蜂窝会话质量守护 通知中心\n"
+                   "- 推送通道：%s\n"
+                   "- 说明：收到此消息表示「%s」推送通道正常。\n"
+                   % (time.strftime("%Y-%m-%d %H:%M:%S"), tlabel, tlabel))
+        ok, resp = wg_push.send_one(target, title, content, timeout=10, retries=2)
+        record_test("test", title, "sent" if ok else "failed", resp, channel=tlabel)
+        results.append((tlabel, ok, resp))
+    ok_all = bool(results) and all(r[1] for r in results)
+    summary = "；".join(
+        r[0] + ("成功" if r[1] else ("失败(" + r[2][:80] + ")")) for r in results
+    )
+    return ok_all, summary, ch
+
+
+def set_notify_pref(kind, enabled):
+    prefs = get_notify_prefs()
+    prefs[kind] = bool(enabled)
+    tmp = NOTIFY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(prefs, f, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, NOTIFY_FILE)
+    try:
+        os.chmod(NOTIFY_FILE, 0o644)
+    except OSError:
+        pass
+    return prefs
+
+
+def sync_state_notify(prefs):
+    """把开关状态同步写入页面读取的状态文件，避免等待守护进程下一轮刷新。"""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            st = {}
+    except Exception:
+        st = {}
+    st["notify"] = dict(prefs)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, STATE_FILE)
+    try:
+        os.chmod(STATE_FILE, 0o644)
+    except OSError:
+        pass
+
+
+def sync_state_runtime(info=None):
+    """把通道与渠道配置状态同步到页面读取的状态文件，无需等待守护下一轮写入。"""
+    info = info if isinstance(info, dict) else wg_push.channel_status()
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            st = {}
+    except Exception:
+        st = {}
+    st.update(info)
+    st["notify"] = get_notify_prefs()
+    tmp = "%s.%d.tmp" % (STATE_FILE, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, STATE_FILE)
+    try:
+        os.chmod(STATE_FILE, 0o644)
+    except OSError:
+        pass
+    return info
+
+
+def main():
+    method = os.environ.get("REQUEST_METHOD", "GET").upper()
+    if method != "POST":
+        return respond(405, "Method Not Allowed", {"ok": False, "error": "仅支持 POST"})
+    ctype = os.environ.get("CONTENT_TYPE", "")
+    if not ctype.lower().startswith("application/json"):
+        return respond(415, "Unsupported Media Type", {"ok": False, "error": "仅接受 application/json"})
+    origin = os.environ.get("HTTP_ORIGIN", "")
+    host = os.environ.get("HTTP_HOST", "")
+    if origin:
+        try:
+            from urllib.parse import urlparse
+            if urlparse(origin).netloc != host:
+                return respond(403, "Forbidden", {"ok": False, "error": "来源校验失败"})
+        except Exception:
+            return respond(403, "Forbidden", {"ok": False, "error": "来源校验失败"})
+    if not require_luci_session():
+        return respond(401, "Unauthorized", {"ok": False, "auth_required": True,
+                       "error": "未登录或 LuCI 会话已过期：请先在浏览器登录 LuCI（/cgi-bin/luci），再刷新本页面"})
+    try:
+        ln = int(os.environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        ln = 0
+    if ln > 4096:
+        return respond(413, "Payload Too Large", {"ok": False, "error": "请求过大"})
+    try:
+        req = json.loads(sys.stdin.buffer.read(ln).decode("utf-8") or "{}")
+    except Exception:
+        return respond(400, "Bad Request", {"ok": False, "error": "请求格式错误"})
+    action = str(req.get("action") or "")
+    if action == "send_test":
+        ok, detail, ch = send_test(req.get("channel"))
+        return respond(200 if ok else 502, "OK" if ok else "Bad Gateway",
+                       {"ok": ok, "action": "send_test", "detail": detail, "channel": ch,
+                        "message": ("测试消息已推送（%s）" % wg_push.channel_label(ch)) if ok else ("推送失败：" + detail)})
+    if action == "set_channel":
+        ch = str(req.get("channel") or "").strip()
+        if ch not in wg_push.VALID_CHANNELS:
+            return respond(400, "Bad Request", {"ok": False, "error": "未知推送通道"})
+        try:
+            wg_push.save_channel(ch)
+        except OSError as ex:
+            return respond(500, "Internal Server Error", {"ok": False, "error": "保存通道失败：%s" % ex})
+        st_info = {}
+        try:
+            st_info = sync_state_runtime()
+        except OSError:
+            st_info = wg_push.channel_status()
+        out = {"ok": True, "action": "set_channel", "channel": ch,
+               "message": "推送通道已切换为 " + wg_push.channel_label(ch)}
+        out.update(st_info)
+        return respond(200, "OK", out)
+    if action == "save_notify_config":
+        try:
+            st_info = wg_push.save_credentials(req)
+        except ValueError as ex:
+            return respond(400, "Bad Request", {"ok": False, "error": str(ex)})
+        try:
+            sync_state_runtime(st_info)
+        except OSError:
+            pass
+        out = {"ok": True, "action": "save_notify_config", "message": "通知渠道配置已保存"}
+        out.update(st_info)
+        return respond(200, "OK", out)
+    if action == "light_test":
+        return light_test(req)
+    if action == "set_notify_all":
+        prefs = get_notify_prefs()
+        changed = []
+        for k in NOTIFY_KINDS:
+            if k in req:
+                prefs[k] = bool(req[k])
+                changed.append(k)
+        tmp = NOTIFY_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(prefs, f, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, NOTIFY_FILE)
+            os.chmod(NOTIFY_FILE, 0o644)
+        except OSError as ex:
+            return respond(500, "Internal Server Error", {"ok": False, "error": "保存开关失败：%s" % ex})
+        sync_state_notify(prefs)
+        return respond(200, "OK", {"ok": True, "action": "set_notify_all",
+                                   "changed": changed, "prefs": prefs, "message": "已保存通知开关"})
+    if action == "set_notify":
+        kind = str(req.get("kind") or "")
+        if kind not in NOTIFY_KINDS:
+            return respond(400, "Bad Request", {"ok": False, "error": "未知通知类型"})
+        enabled = bool(req.get("enabled"))
+        try:
+            prefs = set_notify_pref(kind, enabled)
+        except OSError as ex:
+            return respond(500, "Internal Server Error", {"ok": False, "error": "保存开关失败：%s" % ex})
+        try:
+            sync_state_notify(prefs)
+        except OSError:
+            pass
+        return respond(200, "OK", {"ok": True, "action": "set_notify", "kind": kind,
+                                   "enabled": prefs[kind],
+                                   "message": "已%s%s" % ("开启" if prefs[kind] else "关闭",
+                                                           NOTIFY_LABELS.get(kind, "通知"))})
+    if action not in ("probe", "pause", "resume", "redial"):
+        return respond(400, "Bad Request", {"ok": False, "error": "未知操作"})
+
+    st = get_state()
+    status = st.get("status") or ""
+    pid = (st.get("guard") or {}).get("pid")
+    try:
+        if pid:
+            os.kill(int(pid), 0)
+        else:
+            raise OSError
+    except Exception:
+        return respond(503, "Service Unavailable", {"ok": False, "error": "守护脚本未运行或状态文件未生成"})
+
+    if action in ("probe", "redial") and status in ("checking", "redialing", "warmup"):
+        msg = {"checking": "正在质检，请稍候", "redialing": "正在重拨，请稍候",
+               "warmup": "新会话稳定等待中，请稍候"}.get(status, "任务执行中，请稍候")
+        return respond(409, "Conflict", {"ok": False, "error": msg})
+
+    payload = {"action": action, "ts": int(time.time())}
+    if action == "pause":
+        try:
+            secs = int(req.get("seconds") or 3600)
+        except Exception:
+            secs = 3600
+        payload["seconds"] = max(60, min(secs, 12 * 3600))
+    tmp = CMD_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, CMD_FILE)
+    except OSError as ex:
+        return respond(500, "Internal Server Error", {"ok": False, "error": "写入命令失败：%s" % ex})
+
+    msg = {
+        "probe": "已触发立即质检",
+        "pause": "已暂停自动重拨 %d 分钟" % (payload.get("seconds", 3600) // 60),
+        "resume": "已恢复自动重拨",
+        "redial": "已提交手动重拨，网络将短暂中断",
+    }[action]
+    respond(200, "OK", {"ok": True, "action": action, "message": msg})
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as ex:
+        respond(500, "Internal Server Error", {"ok": False, "error": str(ex)[:120]})
