@@ -1,4 +1,4 @@
-> 免责声明
+> 免责声明（AI 编写说明）
 >
 > 本项目（包括姊妹项目 mu300-f50-sub-manager）均由 AI 编写完成，代码虽已在真机做过基础测试，但仅供参考，不保证适用于所有固件、内核与网络环境。插件涉及节点切换、配置重建、OpenClash/mihomo 重启与蜂窝 WAN 重拨等系统级操作，使用前请务必备份好自己的配置与订阅链接；因使用本项目产生的任何直接或间接损失，作者不承担任何责任，使用风险自负。
 
@@ -37,6 +37,20 @@
 > - **核心依赖**：OpenClash（mihomo 普通内核或 Smart 内核，提供标准控制器 API `/proxies`、`/providers/proxies`）、Python 3、`curl`、`ping`、`ubus`、`uci`、LuCI(uhttpd)。核心守护本身**不需要 Ruby**；只有附带辅助工具 `tools/ensure-probe-config.py` 用 Ruby 读写 YAML（OpenClash 环境自带）。
 > - **信号卡片**：默认通过 `ubus call mu300.modem signal '{"slot":"0"}'` 读取 RSRP/RSRQ/SINR/频段；若该接口不存在（非中兴 UMS9620 平台），信号卡片自动留空，不影响核心质检与重拨功能。
 > - 本开源版**不包含** config-guard（配置漂移守护/守护离线看门狗）和 TG 群消息监听脚本，页面与通知开关中对应的卡片和开关也已移除。
+
+---
+
+## 界面预览
+
+以下截图取自中兴 F50（MU300）LuCI 后台「**VPN → 蜂窝 · 机场质量守护**」，展示会话质量仪表与网络连通性区域。面板卡片本身为亮色设计，这里分别展示在猫点饭深色、浅色 LuCI 外壳下的效果；WAN 会话 IP、出口 IPv4/IPv6 与出口节点名称均已打码。
+
+### 深色 LuCI 环境
+
+![蜂窝会话质量守护深色 LuCI 环境预览](docs/images/wan-guard-preview-dark.png)
+
+### 浅色 LuCI 环境
+
+![蜂窝会话质量守护浅色 LuCI 环境预览](docs/images/wan-guard-preview-light.png)
 
 ---
 
