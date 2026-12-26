@@ -4,6 +4,25 @@
 
 # 蜂窝会话质量守护（wan-guard）for MU300 / 中兴 F50
 
+## 首次使用速览（5 分钟跑起来）
+
+1. **准备环境**：中兴 F50 / MU300 OpenWrt（`network.wan` 为蜂窝拨号接口），已安装 OpenClash（mihomo Smart 核心），带 `python3`、`curl`。
+2. **下载并安装**（安装脚本不会修改 OpenClash YAML，也不会重启 OpenClash）：
+
+   ```sh
+   cd /tmp
+   # 路由器能直连 GitHub 时一键下载；不能直连就电脑下载后用 scp 上传为 /tmp/wan-guard.tar.gz
+   curl -L -o wan-guard.tar.gz https://github.com/li2819966-ai/mu300-f50-wan-guard/releases/download/v1.0.0/mu300-f50-wan-guard-1.0.0.tar.gz
+   tar -xzf wan-guard.tar.gz && cd mu300-f50-wan-guard-1.0.0
+   sh install.sh
+   ```
+3. **补齐探测辅助组**（原生 OpenClash 配置默认通常没有 `_节点探测` 组，单独装本项目时这一步建议先做）：
+   - **方式 A（一键自动补齐，推荐）**：在解压目录运行 `python3 tools/ensure-probe-config.py --apply --restart`。工具会自动读取你 YAML 里现有的全部 `proxy-providers` 键名填入 `use`，**保留 `DIRECT` 兜底防空组**，写入前自动备份原 YAML 并通过 `mihomo -t` 校验后才替换、重启。
+   - **方式 B（手工 YAML 模板）**：复制本仓库的 `examples/probe-helpers.template.yaml`，按里面的中文注释把 2 个组和 2 段 `listeners` 合并进你当前生效的 YAML（不要整份覆盖），然后在 OpenClash 页面重启服务。若你同时安装了项目一 `mu300-f50-sub-manager`，它的重建默认已自动维护这些组和端口，无需手工合并。
+4. **打开页面与接口确认**：先登录 LuCI（`http://<路由器IP>`），进入 **VPN → 蜂窝会话质量守护**。守护会自动从当前 YAML 读取 mihomo API 端口和 `secret`、自动跟随 `mixed-port` 本地代理端口，**不配置任何推送密钥也会开始自动质检与按强度恢复**。
+5. **配置自己的通知渠道**：进入页面「通知」标签，在「通知渠道独立配置」里填入你自己的 PushPlus Token 或钉钉机器人 Webhook 与加签 Secret 保存（默认通道为 PushPlus，可切到钉钉或双通道；不想借用其他插件配置时取消勾选桥接选项）。如果你的日常组名不叫 `手动选择` 或蜂窝接口不叫 `wan`，在 `/etc/wan-guard-settings.json` 中改 `select_group` / `wan_iface` 即可热加载生效。
+
+
 `mu300-f50-wan-guard` 是专为 **中兴 F50 / 中兴问天 MU300 等蜂窝随身 Wi-Fi（CPE）的 OpenWrt 固件**设计、搭配 **OpenClash(mihomo)** 使用的会话质量守护插件。
 
 它针对的是这一类非常典型、但普通断网重拨脚本识别不了的情况：
@@ -146,7 +165,11 @@ python3 tools/ensure-probe-config.py --apply --restart
 
 **方法二：搭配另一个仓库「多订阅管家」自动维护**
 
-如果同时安装了 `mu300-f50-sub-manager`（多订阅管家，同账号下的另一个独立仓库），在它的全局 UCI 设置里打开 `openclash.ocsub.ensure_probe_groups=1`，每次订阅管家重建 YAML 时都会自动确保 `_节点探测`、`_出口探测` 和 `17891/17892` 监听存在并同步全部订阅。仓库 `mu300-f50-sub-manager` 里的 `examples/openclash-multi-sub.example.yaml` 是一份带齐这些配置的干净模板。
+如果同时安装了 `mu300-f50-sub-manager`（多订阅管家，同账号下的另一个独立仓库），其 `openclash.ocsub.ensure_probe_groups` 参数**默认为 `1`（已开启）**，每次订阅管家重建 YAML 时都会自动确保 `_节点探测`、`_出口探测` 和 `17891/17892` 监听存在并同步全部订阅。仓库 `mu300-f50-sub-manager` 里的 `examples/openclash-multi-sub.example.yaml` 是一份带齐这些配置的完整示例。
+
+**方法三：按 YAML 片段模板手工合并**
+
+打开本仓库 `examples/probe-helpers.template.yaml`，按文件内注释把两个组和两个 `listeners` 合并进当前 YAML（模板已带 `DIRECT` 兜底避免空组校验失败）。改完可用 `clash_meta -t` 先自检再重启 OpenClash。
 
 ---
 

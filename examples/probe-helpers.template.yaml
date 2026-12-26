@@ -1,0 +1,49 @@
+# 探测辅助组 YAML 片段模板（供手工合并到当前 OpenClash 生效的 YAML）
+# 注意：这不是一份完整可独立运行的配置！请勿整份覆盖你的配置。
+# 正确用法：把下方 proxy-groups 的两个元素追加到你 YAML 里「proxy-groups:」列表末尾，
+#          把 listeners 的两个元素追加到你 YAML 里「listeners:」列表末尾（没有 listeners 字段就整体新建）。
+#
+# 更省事的方式：直接运行仓库自带的一键补齐脚本（自动读取你现有 proxy-providers 填进 use、
+# 自动备份、并通过 mihomo -t 内核校验后再写入）：
+#   python3 tools/ensure-probe-config.py --apply --restart
+
+proxy-groups:
+  # 1) 隐藏节点抽样探测组：wan-guard 只切换这个组测速，不动你日常使用的选择组
+  - name: "_节点探测"
+    type: select
+    hidden: true
+    # use 填你 YAML 顶层 proxy-providers: 下面的键名（有几个订阅 provider 就填几个）。
+    # 注意：若需填 provider，请删掉下面这行 use: []，改成块级列表格式（参考上方注释示例），不要两行并存。
+    # 示例写法（把「你的provider键名1」换成实际名字并取消缩进对齐到 use）：
+    # use:
+    #   - 你的provider键名1
+    #   - 你的provider键名2
+    use: []
+    # proxies 保留 DIRECT 兜底，确保即使暂时没有可用节点也不会因空选择组导致 mihomo 启动失败。
+    proxies:
+      - DIRECT
+
+  # 2) 隐藏出口探测组：wan-guard 通过本机 17891 端口经由此组查询代理出口 IP
+  - name: "_出口探测"
+    type: select
+    hidden: true
+    # 同样：若填 provider 名称，请先删掉 use: [] 再改为块级列表。
+    use: []
+    proxies:
+      - DIRECT
+
+# 3) 本地回环监听端口（listen 127.0.0.1 只对路由器本机开放，局域网和外网均无法连接，安全）
+listeners:
+  - name: egress-probe
+    type: mixed
+    port: 17891
+    listen: 127.0.0.1
+    proxy: "_出口探测"
+  - name: egress-direct
+    type: mixed
+    port: 17892
+    listen: 127.0.0.1
+    proxy: DIRECT
+
+# 端口冲突提示：若 17891 / 17892 已被占用，改掉这里的 port 后，
+# 需同步修改 /etc/wan-guard-settings.json 中的 egress_probe_port / egress_direct_port。
