@@ -6,7 +6,7 @@
 
 ## 首次使用速览（5 分钟跑起来）
 
-1. **准备环境**：中兴 F50 / MU300 OpenWrt（`network.wan` 为蜂窝拨号接口），已安装 OpenClash（mihomo Smart 核心），带 `python3`、`curl`。
+1. **准备环境**：中兴 F50 / MU300 OpenWrt（`network.wan` 为蜂窝拨号接口），已安装 OpenClash（mihomo 普通内核或 Smart 内核均可），带 `python3`、`curl`。
 2. **下载并安装**（安装脚本不会修改 OpenClash YAML，也不会重启 OpenClash）：
 
    ```sh
@@ -23,7 +23,7 @@
 5. **配置自己的通知渠道**：进入页面「通知」标签，在「通知渠道独立配置」里填入你自己的 PushPlus Token 或钉钉机器人 Webhook 与加签 Secret 保存（默认通道为 PushPlus，可切到钉钉或双通道；不想借用其他插件配置时取消勾选桥接选项）。如果你的日常组名不叫 `手动选择` 或蜂窝接口不叫 `wan`，在 `/etc/wan-guard-settings.json` 中改 `select_group` / `wan_iface` 即可热加载生效。
 
 
-`mu300-f50-wan-guard` 是专为 **中兴 F50 / 中兴问天 MU300 等蜂窝随身 Wi-Fi（CPE）的 OpenWrt 固件**设计、搭配 **OpenClash(mihomo)** 使用的会话质量守护插件。
+`mu300-f50-wan-guard` 是专为 **中兴 F50（型号 MU300）等蜂窝随身 Wi-Fi（CPE）的 OpenWrt 固件**设计、搭配 **OpenClash(mihomo)** 使用的会话质量守护插件。
 
 它针对的是这一类非常典型、但普通断网重拨脚本识别不了的情况：
 
@@ -33,7 +33,8 @@
 
 > 适用对象与边界
 > - **主打系统**：中兴 F50 / MU300（UMS9620，`armsr/armv8`）定制 OpenWrt（实测环境为 OpenWrt 25.12 系，ucode 版 LuCI，`network.wan` 的 `proto` 为 `mu300cell`）。
-> - **核心依赖**：OpenClash（mihomo / Smart 内核，提供标准控制器 API `/proxies`、`/providers/proxies`）、Python 3、`curl`、`ping`、`ubus`、`uci`、LuCI(uhttpd)。核心守护本身**不需要 Ruby**；只有附带辅助工具 `tools/ensure-probe-config.py` 用 Ruby 读写 YAML（OpenClash 环境自带）。
+> - **内核兼容性**：普通 mihomo（官方 Meta）内核和 Smart 内核都可以。守护只用标准 mihomo API（`/proxies`、`/providers/proxies`、节点测活）做抽样质检，不依赖 Smart 专属功能；只有你的 YAML 里使用 `type: smart`、`uselightgbm` 等字段时才需要 Smart 内核。
+> - **核心依赖**：OpenClash（mihomo 普通内核或 Smart 内核，提供标准控制器 API `/proxies`、`/providers/proxies`）、Python 3、`curl`、`ping`、`ubus`、`uci`、LuCI(uhttpd)。核心守护本身**不需要 Ruby**；只有附带辅助工具 `tools/ensure-probe-config.py` 用 Ruby 读写 YAML（OpenClash 环境自带）。
 > - **信号卡片**：默认通过 `ubus call mu300.modem signal '{"slot":"0"}'` 读取 RSRP/RSRQ/SINR/频段；若该接口不存在（非中兴 UMS9620 平台），信号卡片自动留空，不影响核心质检与重拨功能。
 > - 本开源版**不包含** config-guard（配置漂移守护/守护离线看门狗）和 TG 群消息监听脚本，页面与通知开关中对应的卡片和开关也已移除。
 
@@ -116,17 +117,32 @@
 
 ## 3. 安装
 
-### 3.1 解压安装
+### 3.1 下载与解压安装
 
-由于本仓库默认是**私有仓库**，请先在已登录你 GitHub 账号的电脑浏览器上下载源码 ZIP 或 Release 的源码压缩包，再上传到路由器：
+本仓库已公开，无需登录 GitHub。任选一种方式：
+
+**方式一：路由器直接下载（能直连 GitHub 时）**
+
+```sh
+cd /tmp
+curl -L -o wan-guard.tar.gz https://github.com/li2819966-ai/mu300-f50-wan-guard/releases/download/v1.0.0/mu300-f50-wan-guard-1.0.0.tar.gz
+tar -xzf wan-guard.tar.gz
+cd mu300-f50-wan-guard-1.0.0
+sh install.sh
+```
+
+**方式二：电脑下载后上传到路由器**
+
+1. 在电脑浏览器打开 [Releases 页面](https://github.com/li2819966-ai/mu300-f50-wan-guard/releases) 下载 `mu300-f50-wan-guard-1.0.0.tar.gz`（或 `Source code (tar.gz)`；若用 `Download ZIP` 请先在电脑解压目录）；
+2. 用电脑上传：
 
 ```bash
-# 电脑端上传（GitHub 下载的源码包文件名可能带版本号，上传后统一命名为 wan-guard.tar.gz）
 scp mu300-f50-wan-guard-1.0.0.tar.gz root@192.168.1.1:/tmp/wan-guard.tar.gz  # IP 替换为你的路由器
 ```
 
+3. 路由器端解压安装（用 ZIP 则改为解压后的目录路径）：
+
 ```sh
-# 路由器端解压安装
 cd /tmp
 tar -xzf wan-guard.tar.gz
 cd mu300-f50-wan-guard-*        # 例如 mu300-f50-wan-guard-1.0.0
@@ -170,6 +186,10 @@ python3 tools/ensure-probe-config.py --apply --restart
 **方法三：按 YAML 片段模板手工合并**
 
 打开本仓库 `examples/probe-helpers.template.yaml`，按文件内注释把两个组和两个 `listeners` 合并进当前 YAML（模板已带 `DIRECT` 兜底避免空组校验失败）。改完可用 `clash_meta -t` 先自检再重启 OpenClash。
+
+**方法四：直接参考真机脱敏的完整配置模板**
+
+本仓库 `examples/openclash-full-template.yaml` 也内置了 `_节点探测`、`_出口探测` 和 `17891/17892` 监听，自动优选组统一用标准 `url-test`（普通 mihomo 与 Smart 内核均通过 `-t` 校验），适合从零搭建多机场分流。把 `proxy-providers` 里的订阅 URL 和 `secret` 改成你自己的即可使用；若你的自动优选组名是 `智能选择` 而不是 `自动选择`，可在 `/etc/wan-guard-settings.json` 中把 `auto_group` 改为 `"智能选择"`（只影响概览展示，不影响重拨逻辑）。
 
 ---
 

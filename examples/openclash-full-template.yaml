@@ -1,0 +1,1146 @@
+# OpenClash 多机场完整配置模板（由真机配置脱敏整理，仅供参考）
+# 适用内核：普通 mihomo（Clash.Meta）内核、Smart 内核均可。
+#   - 模板中的「智能选择」「XX-自动选择」使用标准 url-test，普通内核可直接跑；
+#     若你用 Smart 内核，可把这两类组的 type 改回 smart 并按需加回 uselightgbm 等 Smart 专属参数。
+#   - 已预置 _节点探测、_出口探测 与本地回环监听 17891 / 17892，蜂窝会话质量守护可直接用。
+#
+# 使用前必改：
+# 1. proxy-providers 中「机场A」~「机场G」的 url 换成你自己的订阅链接（用不完可删多余项，
+#    但记得同步删掉各策略组 use 里的同名项；想省事可装「订阅管家」直接导入订阅自动维护本段）。
+# 2. secret 改成你自己的随机密钥（两个插件会自动读取生效 YAML 里的 external-controller 和 secret）。
+# 3. 在 OpenClash 配置管理中选用本文件为生效配置（或复制内容到你的模板），再启动 OpenClash。
+mode: rule
+mixed-port: 7893
+allow-lan: true
+ipv6: true
+log-level: warning
+unified-delay: true
+tcp-concurrent: true
+find-process-mode: 'off'
+profile:
+  store-selected: false
+  store-fake-ip: true
+external-controller: 0.0.0.0:9090
+secret: please-change-this-secret
+external-controller-cors:
+  allow-origins:
+  - '*'
+  allow-private-network: false
+external-ui: /usr/share/openclash/ui
+external-ui-url: https://codeload.github.com/MetaCubeX/metacubexd/zip/refs/heads/gh-pages
+proxy-providers:
+  机场A:
+    type: http
+    url: https://example.com/sub?token=YOUR_SUB_TOKEN_A
+    path: ./proxy_provider/airport_a.yaml
+    interval: 3600
+    proxy: DIRECT
+    http-user-agent: clash.meta
+    exclude-filter: (?i)过滤|剩余|流量|套餐|到期|使用前|官网|订阅|过期|禁止|重置|客服|导航|群|返利|循环|机场|下次|版本|官址|备用|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|频道|电报|无法|教程|关注|作者|加入|收藏|优惠|福利|邀请|好友|失联|公益|发布|通路|登录|渠道|牢记|永久|余额|阁下|本站|刷新|建议|⚠|t\.me|https?://|\.com|Expire|Remaining|Traffic|网站|网址|获取|说明|提示|访问|更新|地址|定时|以下|超时|@
+    override:
+      udp: true
+      ip-version: ipv4-prefer
+      additional-prefix: 机场A-
+    health-check:
+      url: https://www.gstatic.com/generate_204
+      interval: 900
+      timeout: 10000
+      enable: true
+  机场B:
+    type: http
+    url: https://example.com/sub?token=YOUR_SUB_TOKEN_B
+    path: ./proxy_provider/airport_b.yaml
+    interval: 3600
+    proxy: DIRECT
+    http-user-agent: clash.meta
+    exclude-filter: (?i)过滤|剩余|流量|套餐|到期|使用前|官网|订阅|过期|禁止|重置|客服|导航|群|返利|循环|机场|下次|版本|官址|备用|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|频道|电报|无法|教程|关注|作者|加入|收藏|优惠|福利|邀请|好友|失联|公益|发布|通路|登录|渠道|牢记|永久|余额|阁下|本站|刷新|建议|⚠|t\.me|https?://|\.com|Expire|Remaining|Traffic|网站|网址|获取|说明|提示|访问|更新|地址|定时|以下|超时|@
+    override:
+      udp: true
+      ip-version: ipv4-prefer
+      additional-prefix: 机场B-
+    health-check:
+      url: https://www.gstatic.com/generate_204
+      interval: 1020
+      timeout: 10000
+      enable: true
+  机场C:
+    type: http
+    url: https://example.com/sub?token=YOUR_SUB_TOKEN_C
+    path: ./proxy_provider/airport_c.yaml
+    interval: 3600
+    proxy: DIRECT
+    http-user-agent: clash.meta
+    exclude-filter: (?i)过滤|剩余|流量|套餐|到期|使用前|官网|订阅|过期|禁止|重置|客服|导航|群|返利|循环|机场|下次|版本|官址|备用|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|频道|电报|无法|教程|关注|作者|加入|收藏|优惠|福利|邀请|好友|失联|公益|发布|通路|登录|渠道|牢记|永久|余额|阁下|本站|刷新|建议|⚠|t\.me|https?://|\.com|Expire|Remaining|Traffic|网站|网址|获取|说明|提示|访问|更新|地址|定时|以下|超时|@
+    override:
+      udp: true
+      ip-version: ipv4-prefer
+      additional-prefix: 机场C-
+    health-check:
+      url: https://www.gstatic.com/generate_204
+      interval: 1140
+      timeout: 10000
+      enable: true
+  机场D:
+    type: http
+    url: https://example.com/sub?token=YOUR_SUB_TOKEN_D
+    path: ./proxy_provider/airport_d.yaml
+    interval: 3600
+    proxy: DIRECT
+    http-user-agent: clash.meta
+    exclude-filter: (?i)过滤|剩余|流量|套餐|到期|使用前|官网|订阅|过期|禁止|重置|客服|导航|群|返利|循环|机场|下次|版本|官址|备用|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|频道|电报|无法|教程|关注|作者|加入|收藏|优惠|福利|邀请|好友|失联|公益|发布|通路|登录|渠道|牢记|永久|余额|阁下|本站|刷新|建议|⚠|t\.me|https?://|\.com|Expire|Remaining|Traffic|网站|网址|获取|说明|提示|访问|更新|地址|定时|以下|超时|@
+    override:
+      udp: true
+      ip-version: ipv4-prefer
+      additional-prefix: 机场D-
+    health-check:
+      url: https://www.gstatic.com/generate_204
+      interval: 1260
+      timeout: 10000
+      enable: true
+  机场E:
+    type: http
+    url: https://example.com/sub?token=YOUR_SUB_TOKEN_E
+    path: ./proxy_provider/airport_e.yaml
+    interval: 3600
+    proxy: DIRECT
+    http-user-agent: clash.meta
+    exclude-filter: (?i)过滤|剩余|流量|套餐|到期|使用前|官网|订阅|过期|禁止|重置|客服|导航|群|返利|循环|机场|下次|版本|官址|备用|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|频道|电报|无法|教程|关注|作者|加入|收藏|优惠|福利|邀请|好友|失联|公益|发布|通路|登录|渠道|牢记|永久|余额|阁下|本站|刷新|建议|⚠|t\.me|https?://|\.com|Expire|Remaining|Traffic|网站|网址|获取|说明|提示|访问|更新|地址|定时|以下|超时|@
+    override:
+      udp: true
+      ip-version: ipv4-prefer
+      additional-prefix: 机场E-
+    health-check:
+      url: https://www.gstatic.com/generate_204
+      interval: 1380
+      timeout: 10000
+      enable: true
+  机场F:
+    type: http
+    url: https://example.com/sub?token=YOUR_SUB_TOKEN_F
+    path: ./proxy_provider/airport_f.yaml
+    interval: 3600
+    proxy: DIRECT
+    http-user-agent: clash.meta
+    exclude-filter: (?i)过滤|剩余|流量|套餐|到期|使用前|官网|订阅|过期|禁止|重置|客服|导航|群|返利|循环|机场|下次|版本|官址|备用|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|频道|电报|无法|教程|关注|作者|加入|收藏|优惠|福利|邀请|好友|失联|公益|发布|通路|登录|渠道|牢记|永久|余额|阁下|本站|刷新|建议|⚠|t\.me|https?://|\.com|Expire|Remaining|Traffic|网站|网址|获取|说明|提示|访问|更新|地址|定时|以下|超时|@
+    override:
+      udp: true
+      ip-version: ipv4-prefer
+      additional-prefix: 机场F-
+    health-check:
+      url: https://www.gstatic.com/generate_204
+      interval: 1500
+      timeout: 10000
+      enable: true
+  机场G:
+    type: http
+    url: https://example.com/sub?token=YOUR_SUB_TOKEN_G
+    path: ./proxy_provider/airport_g.yaml
+    interval: 3600
+    proxy: DIRECT
+    http-user-agent: clash.meta
+    exclude-filter: (?i)过滤|剩余|流量|套餐|到期|使用前|官网|订阅|过期|禁止|重置|客服|导航|群|返利|循环|机场|下次|版本|官址|备用|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|频道|电报|无法|教程|关注|作者|加入|收藏|优惠|福利|邀请|好友|失联|公益|发布|通路|登录|渠道|牢记|永久|余额|阁下|本站|刷新|建议|⚠|t\.me|https?://|\.com|Expire|Remaining|Traffic|网站|网址|获取|说明|提示|访问|更新|地址|定时|以下|超时|@
+    override:
+      udp: true
+      ip-version: ipv4-prefer
+      additional-prefix: 机场G-
+    health-check:
+      url: https://www.gstatic.com/generate_204
+      interval: 1620
+      timeout: 10000
+      enable: true
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports:
+      - 80
+      - 8080-8880
+    TLS:
+      ports:
+      - 443
+      - 8443
+    QUIC:
+      ports:
+      - 443
+      - 8443
+  force-domain:
+  - +.netflix.com
+  - +.nflxvideo.net
+  - +.media.dssott.com
+  - +.nflxso.net
+  skip-domain:
+  - Mijia Cloud
+  - +.apple.com
+  - +.push.apple.com
+  - +.mijia.com
+  - +.mi.com
+  - dlg.io.mi.com
+  - +.oray.com
+  - +.sunlogin.net
+  override-destination: false
+  skip-dst-address:
+  - 91.105.192.0/23
+  - 91.108.4.0/22
+  - 91.108.8.0/21
+  - 91.108.16.0/21
+  - 91.108.56.0/22
+  - 95.161.64.0/20
+  - 149.154.160.0/20
+  - 185.76.151.0/24
+  - 194.221.250.50/32
+  - 2001:67c:4e0::/44
+  - 2001:b28:f230::/44
+  - 2a0a:f280::/29
+  - 127.0.0.0/8
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - 100.64.0.0/10
+  - 169.254.0.0/16
+  - ::1/128
+  - fc00::/7
+  - fe80::/10
+dns:
+  enable: true
+  cache-algorithm: arc
+  use-system-hosts: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/15
+  fake-ip-filter-mode: blacklist
+  fake-ip-filter:
+  - +.lan
+  - +.local
+  - rule-set:private-domain
+  - rule-set:fakeip-filter
+  - rule-set:cn
+  - rule-set:connectcheck
+  default-nameserver:
+  - https://223.5.5.5/dns-query
+  - https://223.6.6.6/dns-query
+  direct-nameserver:
+  - 223.5.5.5:53
+  - 119.29.29.29:53
+  direct-nameserver-follow-policy: true
+  proxy-server-nameserver:
+  - https://223.5.5.5/dns-query
+  - https://223.6.6.6/dns-query
+  nameserver:
+  - https://dns.alidns.com/dns-query
+  - https://doh.pub/dns-query
+  nameserver-policy:
+    +.lan: 127.0.0.1:53
+    +.douyinvod.com:
+    - 180.184.1.1
+    - 180.184.2.2
+    +.douyinpic.com:
+    - 180.184.1.1
+    - 180.184.2.2
+    rule-set:cn:
+    - 223.5.5.5:53
+    - 119.29.29.29:53
+    rule-set:private-domain:
+    - https://223.5.5.5/dns-query
+    - https://223.6.6.6/dns-query
+  listen: 0.0.0.0:7874
+  respect-rules: false
+  use-hosts: true
+  fake-ip-range6: 2001:2::1/48
+proxies:
+- name: 拦截
+  type: reject
+- name: 直连 | 双栈
+  type: direct
+- name: 直连 | IPv4优先
+  type: direct
+  ip-version: ipv4-prefer
+- name: 直连 | IPv6优先
+  type: direct
+  ip-version: ipv6-prefer
+- name: 直连 | 仅IPv4
+  type: direct
+  ip-version: ipv4
+- name: 直连 | 仅IPv6
+  type: direct
+  ip-version: ipv6
+proxy-groups:
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  name: 智能选择
+- name: 节点选择
+  type: select
+  proxies:
+  - 智能选择
+  - 手动选择
+  - 负载均衡
+  - 香港
+  - 台湾
+  - 新加坡
+  - 日本
+  - 美国
+  - 英国
+  - 韩国
+  - 其它
+  - 家宽住宅节点
+  - 直连
+  default-selected: 智能选择
+- name: 手动选择
+  type: select
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+- name: _节点探测
+  type: select
+  hidden: true
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+- name: _出口探测
+  type: select
+  hidden: true
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+- name: 负载均衡
+  type: load-balance
+  timeout: 5000
+  lazy: true
+  url: https://www.gstatic.com/generate_204
+  interval: 300
+  expected-status: 204
+  strategy: consistent-hashing
+  empty-fallback: DIRECT
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+- name: AI
+  type: select
+  proxies:
+  - 家宽住宅节点
+  - 智能选择
+  - 手动选择
+  - 美国
+  - 台湾
+  - 新加坡
+  - 日本
+  - 香港
+  default-selected: 家宽住宅节点
+- name: YouTube
+  type: select
+  proxies:
+  - 节点选择
+  - 智能选择
+  - 手动选择
+  - 香港
+  - 新加坡
+  - 日本
+  - 美国
+  default-selected: 节点选择
+- name: Google
+  type: select
+  proxies:
+  - 节点选择
+  - 智能选择
+  - 手动选择
+  - 美国
+  - 台湾
+  - 新加坡
+  - 日本
+  - 香港
+  - 直连
+  default-selected: 节点选择
+- name: GitHub
+  type: select
+  proxies:
+  - 节点选择
+  - 智能选择
+  - 手动选择
+  - 美国
+  - 新加坡
+  - 日本
+  - 香港
+  default-selected: 节点选择
+- name: Microsoft
+  type: select
+  proxies:
+  - 直连
+  - 智能选择
+  - 手动选择
+  - 节点选择
+  - 新加坡
+  default-selected: 直连
+- name: Telegram
+  type: select
+  proxies:
+  - 节点选择
+  - 智能选择
+  - 手动选择
+  - 香港
+  - 新加坡
+  - 日本
+  - 美国
+  - 台湾
+  default-selected: 节点选择
+- name: X
+  type: select
+  proxies:
+  - 智能选择
+  - 手动选择
+  - 香港
+  - 日本
+  - 新加坡
+  - 美国
+  - 台湾
+  default-selected: 智能选择
+- name: Netflix
+  type: select
+  proxies:
+  - 美国
+  - 智能选择
+  - 手动选择
+  - 新加坡
+  - 香港
+  - 日本
+  default-selected: 美国
+- name: TikTok
+  type: select
+  proxies:
+  - 日本
+  - 智能选择
+  - 手动选择
+  - 新加坡
+  - 美国
+  default-selected: 日本
+- name: PikPak
+  type: select
+  proxies:
+  - 香港
+  - 智能选择
+  - 手动选择
+  - 节点选择
+  - 台湾
+  - 日本
+  - 新加坡
+  - 美国
+  default-selected: 香港
+- name: 香港
+  type: select
+  proxies:
+  - 香港-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 香港-自动选择
+  filter: (?i)香港|港深|深港|(?:\b)(?:hk|hkg|hongkong)(?:\b)|🇭🇰
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  filter: (?i)香港|港深|深港|(?:\b)(?:hk|hkg|hongkong)(?:\b)|🇭🇰
+  name: 香港-自动选择
+- name: 台湾
+  type: select
+  proxies:
+  - 台湾-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 台湾-自动选择
+  filter: (?i)台湾|台灣|台北|台中|(?:\b)(?:tw|tpe|khh|tsa)(?:\b)|taiwan|taipei|🇹🇼
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  filter: (?i)台湾|台灣|台北|台中|(?:\b)(?:tw|tpe|khh|tsa)(?:\b)|taiwan|taipei|🇹🇼
+  name: 台湾-自动选择
+- name: 新加坡
+  type: select
+  proxies:
+  - 新加坡-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 新加坡-自动选择
+  filter: (?i)新加坡|狮城|坡县|(?:\b)(?:sg|sin|xsp)(?:\b)|singapore|🇸🇬
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  filter: (?i)新加坡|狮城|坡县|(?:\b)(?:sg|sin|xsp)(?:\b)|singapore|🇸🇬
+  name: 新加坡-自动选择
+- name: 日本
+  type: select
+  proxies:
+  - 日本-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 日本-自动选择
+  filter: (?i)日本|东京|大阪|(?:\b)(?:jp|nrt|hnd|kix|cts)(?:\b)|japan|tokyo|🇯🇵
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  filter: (?i)日本|东京|大阪|(?:\b)(?:jp|nrt|hnd|kix|cts)(?:\b)|japan|tokyo|🇯🇵
+  name: 日本-自动选择
+- name: 美国
+  type: select
+  proxies:
+  - 美国-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 美国-自动选择
+  filter: (?i)美国|美东|美西|(?:\b)(?:us|usa|lax|sfo|jfk|sjc)(?:\b)|america|united states|🇺🇸
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  filter: (?i)美国|美东|美西|(?:\b)(?:us|usa|lax|sfo|jfk|sjc)(?:\b)|america|united states|🇺🇸
+  name: 美国-自动选择
+- name: 英国
+  type: select
+  proxies:
+  - 英国-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 英国-自动选择
+  filter: (?i)英国|(?:\b)(?:uk|gb|britain)(?:\b)|🇬🇧
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  filter: (?i)英国|(?:\b)(?:uk|gb|britain)(?:\b)|🇬🇧
+  name: 英国-自动选择
+- name: 韩国
+  type: select
+  proxies:
+  - 韩国-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 韩国-自动选择
+  filter: (?i)韩国|首尔|(?:\b)(?:kr|icn|gmp|pus)(?:\b)|korea|seoul|🇰🇷
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  filter: (?i)韩国|首尔|(?:\b)(?:kr|icn|gmp|pus)(?:\b)|korea|seoul|🇰🇷
+  name: 韩国-自动选择
+- name: 其它
+  type: select
+  proxies:
+  - 其它-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 其它-自动选择
+  exclude-filter: (?i)(香港|港深|深港|hk|hkg|hongkong|台湾|台灣|台北|台中|taiwan|taipei|新加坡|狮城|坡县|sg|sin|singapore|日本|东京|大阪|jp|nrt|hnd|japan|tokyo|美国|美东|美西|us|usa|america|英国|uk|gb|britain|london|韩国|首尔|kr|korea|seoul|🇭🇰|🇹🇼|🇸🇬|🇯🇵|🇺🇸|🇬🇧|🇰🇷)
+- type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 25
+  expected-status: 204
+  max-failed-times: 2
+  lazy: false
+  empty-fallback: DIRECT
+  hidden: true
+  exclude-filter: (?i)(香港|港深|深港|hk|hkg|hongkong|台湾|台灣|台北|台中|taiwan|taipei|新加坡|狮城|坡县|sg|sin|singapore|日本|东京|大阪|jp|nrt|hnd|japan|tokyo|美国|美东|美西|us|usa|america|英国|uk|gb|britain|london|韩国|首尔|kr|korea|seoul|🇭🇰|🇹🇼|🇸🇬|🇯🇵|🇺🇸|🇬🇧|🇰🇷)
+  name: 其它-自动选择
+- name: 家宽住宅节点
+  type: select
+  proxies:
+  - 家宽住宅-自动选择
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  default-selected: 家宽住宅-自动选择
+  filter: 家宽|住宅
+- name: 家宽住宅-自动选择
+  type: url-test
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+  filter: 家宽|住宅
+  url: https://www.gstatic.com/generate_204
+  interval: 180
+  timeout: 4000
+  tolerance: 50
+  expected-status: 204
+  lazy: false
+  hidden: true
+- name: 测速专用
+  type: select
+  use:
+  - 机场A
+  - 机场B
+  - 机场C
+  - 机场D
+  - 机场E
+  - 机场F
+  - 机场G
+- name: 直连
+  type: select
+  proxies:
+  - 直连 | 双栈
+  - 直连 | IPv4优先
+  - 直连 | IPv6优先
+  - 直连 | 仅IPv4
+  - 直连 | 仅IPv6
+  default-selected: 直连 | 双栈
+- name: AdBlock
+  type: select
+  proxies:
+  - 拦截
+  default-selected: 拦截
+- name: 漏网之鱼
+  type: select
+  proxies:
+  - 节点选择
+  - 智能选择
+  - 手动选择
+  - 香港
+  - 日本
+  - 美国
+  - 新加坡
+  - 台湾
+  - 直连
+  default-selected: 节点选择
+rules:
+- RULE-SET,private-domain,直连
+- RULE-SET,private-ip,直连,no-resolve
+- DOMAIN-SUFFIX,lan,直连
+- DOMAIN-SUFFIX,local,直连
+- DOMAIN,connectivitycheck.gstatic.com,DIRECT
+- DOMAIN,connectivitycheck.platform.hicloud.com,DIRECT
+- DOMAIN,connect.rom.miui.com,DIRECT
+- DOMAIN,connectivitycheck.vivo.com.cn,DIRECT
+- DOMAIN,wifi.vivo.com.cn,DIRECT
+- DOMAIN,captive.apple.com,DIRECT
+- DOMAIN,www.msftconnecttest.com,DIRECT
+- DOMAIN,www.msftncsi.com,DIRECT
+- RULE-SET,connectcheck,DIRECT
+- DOMAIN-SUFFIX,googleads.g.doubleclick.net,REJECT
+- DOMAIN-SUFFIX,www.googleadservices.com,REJECT
+- DOMAIN-SUFFIX,adservice.google.com,REJECT
+- DOMAIN-SUFFIX,ads.google.com,REJECT
+- DOMAIN-SUFFIX,pagead2.googlesyndication.com,REJECT
+- DOMAIN-SUFFIX,tpc.googlesyndication.com,REJECT
+- DOMAIN-SUFFIX,video-stats.video.google.com,REJECT
+- RULE-SET,ads,AdBlock
+- RULE-SET,tracker,AdBlock
+- RULE-SET,ads-cn,AdBlock,no-resolve
+- DOMAIN-KEYWORD,dl-a10b-,PikPak
+- DOMAIN-KEYWORD,dl-z01a-,PikPak
+- DOMAIN-KEYWORD,dl-b07-,PikPak
+- DOMAIN-KEYWORD,pikpak,PikPak
+- DOMAIN-SUFFIX,dlandroid.rcv.sandai.net,PikPak
+- DOMAIN-SUFFIX,hub5idx.v6.shub.sandai.net,PikPak
+- DOMAIN-SUFFIX,hub5pn.wap.sandai.net,PikPak
+- DOMAIN-SUFFIX,hub5pnc.sandai.net,PikPak
+- DOMAIN-SUFFIX,hub5pr.v6.phub.sandai.net,PikPak
+- DOMAIN-SUFFIX,hubciddata.sandai.net,PikPak
+- DOMAIN-SUFFIX,speedtest.net,测速专用
+- DOMAIN-SUFFIX,ookla.com,测速专用
+- DOMAIN-SUFFIX,ooklaserver.net,测速专用
+- DOMAIN-SUFFIX,speedtestcustom.com,测速专用
+- DOMAIN-SUFFIX,pingtest.net,测速专用
+- DOMAIN-SUFFIX,cellmaps.com,测速专用
+- DOMAIN-SUFFIX,ekahau.com,测速专用
+- DOMAIN-SUFFIX,ekahau.cloud,测速专用
+- DOMAIN-SUFFIX,webtest.net,测速专用
+- DOMAIN-SUFFIX,speedtest.co,测速专用
+- DOMAIN-SUFFIX,cdnst.net,测速专用
+- DOMAIN-SUFFIX,speedtest.com.sg,测速专用
+- DOMAIN-SUFFIX,speedtest.io,测速专用
+- DOMAIN-SUFFIX,speedtest.guru,测速专用
+- DOMAIN-SUFFIX,fast.com,测速专用
+- DOMAIN-SUFFIX,speed.cloudflare.com,测速专用
+- DOMAIN,fiber.google.com,测速专用
+- DOMAIN-SUFFIX,measurementlab.net,测速专用
+- DOMAIN-SUFFIX,speed.measurementlab.net,测速专用
+- DOMAIN-SUFFIX,librespeed.org,测速专用
+- DOMAIN-SUFFIX,librespeed.com,测速专用
+- DOMAIN-SUFFIX,librespeed.io,测速专用
+- DOMAIN-SUFFIX,nperf.com,测速专用
+- DOMAIN-SUFFIX,speedof.me,测速专用
+- DOMAIN-SUFFIX,testmy.net,测速专用
+- DOMAIN-SUFFIX,openspeedtest.com,测速专用
+- DOMAIN-SUFFIX,speedcheck.org,测速专用
+- DOMAIN-SUFFIX,bandwidthplace.com,测速专用
+- DOMAIN-SUFFIX,speakeasy.net,测速专用
+- DOMAIN-SUFFIX,testmyspeed.com,测速专用
+- DOMAIN-SUFFIX,whoer.net,测速专用
+- DOMAIN-SUFFIX,snssdk.com,直连
+- DOMAIN-SUFFIX,amemv.com,直连
+- DOMAIN-SUFFIX,douyin.com,直连
+- DOMAIN-SUFFIX,douyinpic.com,直连
+- DOMAIN-SUFFIX,douyinvod.com,直连
+- DOMAIN-SUFFIX,douyincdn.com,直连
+- DOMAIN-SUFFIX,douyinstatic.com,直连
+- DOMAIN-SUFFIX,byteimg.com,直连
+- DOMAIN-SUFFIX,bytedance.com,直连
+- DOMAIN-SUFFIX,zijieapi.com,直连
+- RULE-SET,apple-cn,直连
+- RULE-SET,games-cn,直连
+- DOMAIN-SUFFIX,tiktok.com,TikTok
+- DOMAIN-SUFFIX,tiktokv.com,TikTok
+- DOMAIN-SUFFIX,tiktokcdn.com,TikTok
+- DOMAIN-SUFFIX,tiktokcdn-us.com,TikTok
+- DOMAIN-SUFFIX,tiktokglobalshop.com,TikTok
+- DOMAIN-SUFFIX,musical.ly,TikTok
+- DOMAIN-SUFFIX,muscdn.com,TikTok
+- DOMAIN-SUFFIX,byteoversea.com,TikTok
+- DOMAIN-SUFFIX,byteoverseaus.com,TikTok
+- DOMAIN-SUFFIX,ttlivecdn.com,TikTok
+- DOMAIN-SUFFIX,ibytedtos.com,TikTok
+- DOMAIN-SUFFIX,ibyteimg.com,TikTok
+- RULE-SET,tiktok,TikTok
+- RULE-SET,spotify,节点选择
+- RULE-SET,ai-common,AI
+- RULE-SET,ai-gemini,AI
+- RULE-SET,youtube,YouTube
+- RULE-SET,netflix,Netflix
+- RULE-SET,telegram-domain,Telegram
+- DOMAIN-SUFFIX,github.com,GitHub
+- DOMAIN-SUFFIX,githubusercontent.com,GitHub
+- DOMAIN-SUFFIX,githubassets.com,GitHub
+- DOMAIN-SUFFIX,githubapp.com,GitHub
+- DOMAIN-SUFFIX,github.dev,GitHub
+- DOMAIN-SUFFIX,githubstatus.com,GitHub
+- DOMAIN-SUFFIX,ghcr.io,GitHub
+- DOMAIN-SUFFIX,github.io,GitHub
+- DOMAIN-SUFFIX,npm.pkg.github.com,GitHub
+- RULE-SET,google-domain,Google
+- RULE-SET,microsoft-cn,直连
+- RULE-SET,microsoft,Microsoft
+- RULE-SET,cn,直连
+- RULE-SET,twitter-domain,X
+- RULE-SET,geolocation-!cn,漏网之鱼
+- RULE-SET,netflix-ip,Netflix,no-resolve
+- RULE-SET,telegram-ip,Telegram,no-resolve
+- RULE-SET,google-ip,Google,no-resolve
+- RULE-SET,cnip,直连,no-resolve
+- DST-PORT,853,REJECT
+- MATCH,漏网之鱼
+rule-providers:
+  private-domain:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs
+    path: ./rule_provider/private-domain
+  fakeip-filter:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-doh.mrs
+    path: ./rule_provider/fakeip-filter
+  ads:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ads-all.mrs
+    path: ./rule_provider/ads
+  tracker:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/tracker.mrs
+    path: ./rule_provider/tracker
+  ads-cn:
+    type: http
+    interval: 86400
+    format: yaml
+    behavior: classical
+    url: https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/AdvertisingLite/AdvertisingLite_Classical.yaml
+    path: ./rule_provider/ads-cn-classical
+  spotify:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/spotify.mrs
+    path: ./rule_provider/spotify
+  ai-common:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs
+    path: ./rule_provider/ai-common
+  ai-gemini:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google-gemini.mrs
+    path: ./rule_provider/ai-gemini
+  tiktok:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/tiktok.mrs
+    path: ./rule_provider/tiktok
+  youtube:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/youtube.mrs
+    path: ./rule_provider/youtube
+  netflix:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/netflix.mrs
+    path: ./rule_provider/netflix
+  telegram-domain:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/telegram.mrs
+    path: ./rule_provider/telegram-domain
+  google-domain:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs
+    path: ./rule_provider/google-domain
+  microsoft:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/microsoft.mrs
+    path: ./rule_provider/microsoft
+  microsoft-cn:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/microsoft@cn.mrs
+    path: ./rule_provider/microsoft-cn
+  apple-cn:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/apple@cn.mrs
+    path: ./rule_provider/apple-cn
+  games-cn:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-games@cn.mrs
+    path: ./rule_provider/games-cn
+  cn:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs
+    path: ./rule_provider/cn
+  netflix-ip:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: ipcidr
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/netflix.mrs
+    path: ./rule_provider/netflix-ip
+  telegram-ip:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: ipcidr
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs
+    path: ./rule_provider/telegram-ip
+  google-ip:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: ipcidr
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/google.mrs
+    path: ./rule_provider/google-ip
+  cnip:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: ipcidr
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs
+    path: ./rule_provider/cnip
+  private-ip:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: ipcidr
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/private.mrs
+    path: ./rule_provider/private-ip
+  connectcheck:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/connectivity-check.mrs
+    path: ./rule_provider/geosite-connectivity-check
+  geolocation-!cn:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-!cn.mrs
+    path: ./rule_provider/geosite-geolocation-not-cn
+  twitter-domain:
+    type: http
+    interval: 86400
+    format: mrs
+    behavior: domain
+    url: https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/twitter.mrs
+    path: ./rule_provider/twitter-domain
+ntp:
+  enable: true
+  write-to-system: false
+  server: ntp.aliyun.com
+  port: 123
+  interval: 360
+redir-port: 7892
+tproxy-port: 7895
+bind-address: '*'
+external-ui-name: metacubexd
+keep-alive-interval: 15
+keep-alive-idle: 30
+experimental:
+  quic-go-disable-gso: true
+hosts:
+  openwrt.lan: lan
+  immortalwrt.lan: lan
+  lede.lan: lan
+  router.lan: lan
+  F50.lan: lan
+  +.mcdn.bilivideo.com: 0.0.0.0
+  +.mcdn.bilivideo.cn: 0.0.0.0
+  +.edge.mountaintoys.cn: 0.0.0.0
+  services.googleapis.cn: services.googleapis.com
+  +.h2.smtcdns.net: 0.0.0.0
+  doh.pub:
+  - 1.12.12.12
+  - 120.53.53.53
+  dns.google:
+  - 8.8.8.8
+  - 8.8.4.4
+listeners:
+- name: egress-probe
+  type: mixed
+  port: 17891
+  listen: 127.0.0.1
+  proxy: _出口探测
+- name: egress-direct
+  type: mixed
+  port: 17892
+  listen: 127.0.0.1
+  proxy: DIRECT
